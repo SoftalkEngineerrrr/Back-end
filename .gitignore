@@ -1,0 +1,16 @@
+# macOS
+.DS_Store
+
+# Build artifacts & runtime directories
+bin/
+var/
+*.exe
+*.test
+*.out
+coverage.out
+
+# Logs & local environment secrets
+*.log
+.env
+.env.*
+secret*

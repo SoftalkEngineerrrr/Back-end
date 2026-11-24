@@ -1,0 +1,224 @@
+package identity
+
+import (
+	"context"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+	"time"
+
+	"github.com/jmoiron/sqlx"
+
+	"github.com/SoftalkEngineerrrr/Back-end/internal/platform/logging"
+	"github.com/SoftalkEngineerrrr/Back-end/internal/platform/mysql"
+	"github.com/SoftalkEngineerrrr/Back-end/internal/protocol"
+)
+
+// IdentityService 协调登录、会话校验、注销与管理员账户生命周期（对应 UC-01、UC-10、R06、S06）。
+type IdentityService struct {
+	db         *sqlx.DB
+	users      UserRepository
+	sessions   SessionRepository
+	encoder    PasswordEncoder
+	audit      logging.AuditRepository
+	csrfSecret []byte
+	sessionTTL time.Duration
+}
+
+// NewIdentityService 通过显式构造函数注入依赖（对应 ADR-09）。
+func NewIdentityService(
+	db *sqlx.DB,
+	users UserRepository,
+	sessions SessionRepository,
+	encoder PasswordEncoder,
+	audit logging.AuditRepository,
+	csrfSecret []byte,
+	sessionTTL time.Duration,
+) *IdentityService {
+	if sessionTTL <= 0 {
+		sessionTTL = 8 * time.Hour // 默认会话 8 小时（§5.3.2）
+	}
+	return &IdentityService{
+		db:         db,
+		users:      users,
+		sessions:   sessions,
+		encoder:    encoder,
+		audit:      audit,
+		csrfSecret: csrfSecret,
+		sessionTTL: sessionTTL,
+	}
+}
+
+// LoginResult 返回会话原始令牌（仅用于写入 HttpOnly Cookie）、CSRF 令牌与用户概要。
+type LoginResult struct {
+	RawToken  string
+	CSRFToken string
+	User      *User
+	ExpiresAt time.Time
+}
+
+// Login 验证账户密码并签发服务端随机令牌会话（对应 UC-01、§4.2、§5.3.2）。
+func (s *IdentityService) Login(ctx context.Context, username, password string) (*LoginResult, error) {
+	norm := NormalizeUsername(username)
+	u, err := s.users.FindByUsername(ctx, norm)
+	if err != nil {
+		return nil, fmt.Errorf("%w: invalid credentials", protocol.ErrUnauthorized)
+	}
+	if !u.IsActive() {
+		return nil, fmt.Errorf("%w: invalid credentials", protocol.ErrUnauthorized)
+	}
+	if err := s.encoder.Verify(u.PasswordHash, password); err != nil {
+		return nil, fmt.Errorf("%w: invalid credentials", protocol.ErrUnauthorized)
+	}
+
+	rawBytes := make([]byte, 32)
+	if _, err := rand.Read(rawBytes); err != nil {
+		return nil, fmt.Errorf("generate session token: %w", err)
+	}
+	rawToken := hex.EncodeToString(rawBytes)
+	tokenHash := HashSessionToken(rawToken)
+
+	dbNow, err := mysql.NowUTC(ctx, s.db)
+	if err != nil {
+		return nil, err
+	}
+	expiresAt := dbNow.Add(s.sessionTTL)
+	sess := &Session{
+		TokenHash: tokenHash,
+		UserID:    u.ID,
+		ExpiresAt: expiresAt,
+	}
+	if _, err := s.sessions.Create(ctx, s.db, sess); err != nil {
+		return nil, fmt.Errorf("persist session: %w", err)
+	}
+
+	return &LoginResult{
+		RawToken:  rawToken,
+		CSRFToken: s.DeriveCSRFToken(tokenHash),
+		User:      u,
+		ExpiresAt: expiresAt,
+	}, nil
+}
+
+// Logout 撤销当前会话（对应 UC-01、§6.1 POST /auth/logout）。
+func (s *IdentityService) Logout(ctx context.Context, rawToken string) error {
+	dbNow, err := mysql.NowUTC(ctx, s.db)
+	if err != nil {
+		return err
+	}
+	return s.sessions.RevokeByTokenHash(ctx, HashSessionToken(rawToken), dbNow)
+}
+
+// Authenticate 根据 Cookie 中的原始会话令牌校验当前会话与账户有效性（对应 §4.2）。
+func (s *IdentityService) Authenticate(ctx context.Context, rawToken string) (*AuthPrincipal, error) {
+	if rawToken == "" {
+		return nil, protocol.ErrUnauthorized
+	}
+	dbNow, err := mysql.NowUTC(ctx, s.db)
+	if err != nil {
+		return nil, err
+	}
+	tokenHash := HashSessionToken(rawToken)
+	sess, u, err := s.sessions.FindValidByTokenHash(ctx, tokenHash, dbNow)
+	if err != nil || !sess.IsValid(dbNow) || !u.IsActive() {
+		return nil, protocol.ErrUnauthorized
+	}
+	return &AuthPrincipal{
+		UserID:      u.ID,
+		Username:    u.Username,
+		DisplayName: u.DisplayName,
+		Role:        u.Role,
+		SessionID:   sess.ID,
+		TokenHash:   tokenHash,
+	}, nil
+}
+
+// CreateUser 由管理员创建新账户并写入审计日志（对应 UC-10、§6.1 POST /admin/users）。
+func (s *IdentityService) CreateUser(ctx context.Context, actor *AuthPrincipal, username, displayName, initialPassword string, role protocol.UserRole) (*User, error) {
+	norm := NormalizeUsername(username)
+	if len(norm) < 3 || len(norm) > 64 || len(displayName) < 1 || len(displayName) > 64 || len(initialPassword) < 8 {
+		return nil, fmt.Errorf("%w: invalid user fields", protocol.ErrValidation)
+	}
+	hash, err := s.encoder.Hash(initialPassword)
+	if err != nil {
+		return nil, fmt.Errorf("hash password: %w", err)
+	}
+
+	u := &User{
+		Username:     norm,
+		DisplayName:  displayName,
+		PasswordHash: hash,
+		Role:         role,
+		Status:       protocol.UserStatusActive,
+	}
+
+	err = mysql.WithTx(ctx, s.db, func(tx *sqlx.Tx) error {
+		id, err := s.users.Create(ctx, tx, u)
+		if err != nil {
+			return err
+		}
+		u.ID = id
+		return s.audit.Record(ctx, tx, logging.AuditEntry{
+			ActorUserID: &actor.UserID,
+			Action:      "USER_CREATED",
+			TargetType:  "app_user",
+			TargetID:    id,
+			Detail:      map[string]any{"username": norm, "role": role},
+			RequestID:   logging.RequestIDFromContext(ctx),
+		})
+	})
+	if err != nil {
+		return nil, err
+	}
+	return u, nil
+}
+
+// UpdateUserStatus 启用或停用账户；停用时同事务撤销该用户所有有效会话并审计（对应 S06、§5.3.2、§6.1）。
+func (s *IdentityService) UpdateUserStatus(ctx context.Context, actor *AuthPrincipal, targetUserID uint64, status protocol.UserStatus) error {
+	if status != protocol.UserStatusActive && status != protocol.UserStatusDisabled {
+		return fmt.Errorf("%w: invalid user status", protocol.ErrValidation)
+	}
+	return mysql.WithTx(ctx, s.db, func(tx *sqlx.Tx) error {
+		dbNow, err := mysql.NowUTC(ctx, tx)
+		if err != nil {
+			return err
+		}
+		if err := s.users.UpdateStatus(ctx, tx, targetUserID, status); err != nil {
+			return err
+		}
+		if status == protocol.UserStatusDisabled {
+			if err := s.sessions.RevokeAllByUserID(ctx, tx, targetUserID, dbNow); err != nil {
+				return err
+			}
+		}
+		return s.audit.Record(ctx, tx, logging.AuditEntry{
+			ActorUserID: &actor.UserID,
+			Action:      "USER_STATUS_UPDATED",
+			TargetType:  "app_user",
+			TargetID:    targetUserID,
+			Detail:      map[string]any{"status": status},
+			RequestID:   logging.RequestIDFromContext(ctx),
+		})
+	})
+}
+
+// DeriveCSRFToken 从服务端密钥与会话令牌哈希派生 CSRF Token，无需额外持久化（对应 §5.3.2）。
+func (s *IdentityService) DeriveCSRFToken(tokenHash string) string {
+	mac := hmac.New(sha256.New, s.csrfSecret)
+	mac.Write([]byte(tokenHash))
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
+// VerifyCSRFToken 校验请求头携带的 CSRF Token 与当前会话是否匹配。
+func (s *IdentityService) VerifyCSRFToken(tokenHash, provided string) bool {
+	expected := s.DeriveCSRFToken(tokenHash)
+	return hmac.Equal([]byte(expected), []byte(provided))
+}
+
+// HashSessionToken 使用 SHA-256 生成 64 位小写十六进制会话摘要（对应 §5.3.2）。
+func HashSessionToken(rawToken string) string {
+	sum := sha256.Sum256([]byte(rawToken))
+	return hex.EncodeToString(sum[:])
+}
