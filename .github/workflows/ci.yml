@@ -1,0 +1,110 @@
+name: Backend CI
+
+on:
+  push:
+    branches:
+      - main
+      - dev
+  pull_request:
+    branches:
+      - main
+      - dev
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  lint-and-unit:
+    name: Format, Vet, Build & Unit Tests
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: judge-backend
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: judge-backend/go.mod
+          cache-dependency-path: judge-backend/go.sum
+
+      - name: Check gofmt formatting
+        run: |
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then
+            echo "The following files are not gofmt-formatted:"
+            echo "$unformatted"
+            exit 1
+          fi
+
+      - name: Run go vet
+        run: go vet ./...
+
+      - name: Run unit tests with race detector
+        run: go test -race -v ./...
+
+      - name: Build binaries (api, worker, server)
+        run: |
+          mkdir -p bin
+          go build -o bin/api ./cmd/api
+          go build -o bin/worker ./cmd/worker
+          go build -o bin/server ./cmd/server
+
+  integration-smoke:
+    name: MySQL & RabbitMQ Integration Smoke
+    needs: lint-and-unit
+    runs-on: ubuntu-latest
+    services:
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: root
+          MYSQL_DATABASE: oj_test
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -uroot -proot --silent"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=20
+      rabbitmq:
+        image: rabbitmq:3.13-management
+        ports:
+          - 5672:5672
+        options: >-
+          --health-cmd="rabbitmq-diagnostics -q ping"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=20
+    defaults:
+      run:
+        working-directory: judge-backend
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: judge-backend/go.mod
+          cache-dependency-path: judge-backend/go.sum
+
+      - name: Apply P0 schema migration
+        run: |
+          command -v mysql >/dev/null 2>&1 || (sudo apt-get update && sudo apt-get install -y mysql-client)
+          for i in $(seq 1 30); do
+            if mysql -h 127.0.0.1 -P 3306 -uroot -proot --protocol=TCP -e "SELECT 1" >/dev/null 2>&1; then
+              break
+            fi
+            sleep 2
+          done
+          mysql -h 127.0.0.1 -P 3306 -uroot -proot --protocol=TCP oj_test < migrations/00001_init_p0_schema.sql
+
+      - name: Run integration smoke tests
+        env:
+          MYSQL_DSN: "root:root@tcp(127.0.0.1:3306)/oj_test?parseTime=true&loc=UTC&charset=utf8mb4"
+          RABBITMQ_URL: "amqp://guest:guest@127.0.0.1:5672/"
+        run: go test -tags=integration -race -v ./tests/integration/...
