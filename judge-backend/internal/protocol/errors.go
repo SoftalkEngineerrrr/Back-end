@@ -74,7 +74,11 @@ func MapErrorToHTTP(err error) (status int, code, message string, retryAfter int
 		return http.StatusNotFound, "NOT_FOUND", "resource not found", 0
 	case errors.Is(err, ErrIdempotencyConflict):
 		return http.StatusConflict, "IDEMPOTENCY_CONFLICT", "idempotency key reused with different payload", 0
-	case errors.Is(err, ErrConflict), errors.Is(err, ErrExamNotActive), errors.Is(err, ErrInvalidTransition), errors.Is(err, ErrSystemErrorBlocksPublish):
+	case errors.Is(err, ErrExamNotActive):
+		return http.StatusConflict, "EXAM_NOT_ACTIVE", err.Error(), 0
+	case errors.Is(err, ErrSystemErrorBlocksPublish):
+		return http.StatusConflict, "PUBLISH_BLOCKED", err.Error(), 0
+	case errors.Is(err, ErrConflict), errors.Is(err, ErrInvalidTransition):
 		return http.StatusConflict, "CONFLICT", err.Error(), 0
 	case errors.Is(err, ErrValidation):
 		return http.StatusUnprocessableEntity, "VALIDATION_ERROR", err.Error(), 0

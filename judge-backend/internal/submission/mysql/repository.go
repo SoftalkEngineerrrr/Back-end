@@ -3,7 +3,9 @@ package mysql
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
+	"strconv"
 	"time"
 
 	"github.com/jmoiron/sqlx"
@@ -66,7 +68,6 @@ func (r *Repository) LockUserAndGuardForSubmit(ctx context.Context, tx *sqlx.Tx,
 // ResolveForSubmit 在同一事务中锁定并解析目标版本、考试成员资格与时间窗口（对应 BR-01、BR-03、§4.8.1）。
 func (r *Repository) ResolveForSubmit(ctx context.Context, tx *sqlx.Tx, userID uint64, cmd submission.SubmitCommand, dbNow time.Time) (*submission.ResolvedContext, error) {
 	if cmd.ExamID == nil {
-		// 练习上下文：锁定题目与当前 READY 版本（对应 BR-03）
 		const q = `
 			SELECT p.visibility, p.status AS p_status, p.owner_id, pv.id AS version_id, pv.status AS v_status, pv.content_hash
 			FROM problem p
@@ -97,12 +98,12 @@ func (r *Repository) ResolveForSubmit(ctx context.Context, tx *sqlx.Tx, userID u
 			ProblemVersionID:   *row.VersionID,
 			VersionContentHash: *row.ContentHash,
 			EnvironmentDigest:  r.trustedEnvDigest,
+			AllowedLanguages:   protocol.AllLanguages(),
 			HasProblemAccess:   true,
 		}, nil
 	}
 
-	// 考试上下文：按锁序锁定 exam -> paper_item -> problem_version（对应 §4.8.1）
-	const examQ = `SELECT id, paper_id, state, start_at, end_at, environment_digest FROM exam WHERE id = ? FOR UPDATE`
+	const examQ = `SELECT id, paper_id, state, start_at, end_at, environment_digest, CAST(allowed_languages AS CHAR) AS allowed_languages FROM exam WHERE id = ? FOR UPDATE`
 	var ex struct {
 		ID                uint64             `db:"id"`
 		PaperID           uint64             `db:"paper_id"`
@@ -110,6 +111,7 @@ func (r *Repository) ResolveForSubmit(ctx context.Context, tx *sqlx.Tx, userID u
 		StartAt           time.Time          `db:"start_at"`
 		EndAt             time.Time          `db:"end_at"`
 		EnvironmentDigest string             `db:"environment_digest"`
+		AllowedLanguages  string             `db:"allowed_languages"`
 	}
 	if err := tx.GetContext(ctx, &ex, examQ, *cmd.ExamID); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -138,6 +140,8 @@ func (r *Repository) ResolveForSubmit(ctx context.Context, tx *sqlx.Tx, userID u
 		}
 		return nil, err
 	}
+	var allowed []protocol.Language
+	_ = json.Unmarshal([]byte(ex.AllowedLanguages), &allowed)
 	windowOpen := (ex.State == protocol.ExamScheduled || ex.State == protocol.ExamRunning) &&
 		!dbNow.Before(ex.StartAt) && dbNow.Before(ex.EndAt)
 
@@ -148,6 +152,7 @@ func (r *Repository) ResolveForSubmit(ctx context.Context, tx *sqlx.Tx, userID u
 		EnvironmentDigest:  ex.EnvironmentDigest,
 		ExamID:             &ex.ID,
 		PaperItemID:        &item.PaperItemID,
+		AllowedLanguages:   allowed,
 		HasProblemAccess:   true,
 		IsExamMember:       memberCnt > 0,
 		ExamWindowOpen:     windowOpen,
@@ -217,8 +222,24 @@ func (r *Repository) SaveWithAttemptAndOutbox(ctx context.Context, tx *sqlx.Tx, 
 
 func (r *Repository) FindViewDetail(ctx context.Context, submissionID uint64) (*submission.SubmissionViewRecord, error) {
 	const q = `
-		SELECT s.*, e.owner_id AS exam_owner_id, ja.phase AS active_phase, ja.compile_log
+		SELECT
+			s.*,
+			pv.problem_id AS problem_id,
+			p.title AS problem_title,
+			pv.version_no AS version_no,
+			pv.time_limit_ms AS time_limit_ms,
+			pv.wall_limit_ms AS wall_limit_ms,
+			pv.memory_limit_kb AS memory_limit_kb,
+			pv.output_limit_bytes AS output_limit_bytes,
+			(SELECT COUNT(*) FROM test_case tc WHERE tc.problem_version_id = pv.id) AS total_case_count,
+			e.id AS exam_id,
+			e.title AS exam_title,
+			e.owner_id AS exam_owner_id,
+			ja.phase AS active_phase,
+			ja.compile_log AS compile_log
 		FROM submission s
+		JOIN problem_version pv ON pv.id = s.problem_version_id
+		JOIN problem p ON p.id = pv.problem_id
 		LEFT JOIN exam_record er ON er.id = s.exam_record_id
 		LEFT JOIN exam e ON e.id = er.exam_id
 		LEFT JOIN judge_attempt ja ON ja.id = s.active_attempt_id
@@ -226,9 +247,19 @@ func (r *Repository) FindViewDetail(ctx context.Context, submissionID uint64) (*
 		LIMIT 1`
 	var row struct {
 		submission.Submission
-		ExamOwnerID *uint64              `db:"exam_owner_id"`
-		ActivePhase *protocol.JudgePhase `db:"active_phase"`
-		CompileLog  *string              `db:"compile_log"`
+		ProblemID        uint64               `db:"problem_id"`
+		ProblemTitle     string               `db:"problem_title"`
+		VersionNo        uint32               `db:"version_no"`
+		TimeLimitMS      uint32               `db:"time_limit_ms"`
+		WallLimitMS      uint32               `db:"wall_limit_ms"`
+		MemoryLimitKB    uint32               `db:"memory_limit_kb"`
+		OutputLimitBytes uint32               `db:"output_limit_bytes"`
+		TotalCaseCount   int                  `db:"total_case_count"`
+		ExamID           *uint64              `db:"exam_id"`
+		ExamTitle        *string              `db:"exam_title"`
+		ExamOwnerID      *uint64              `db:"exam_owner_id"`
+		ActivePhase      *protocol.JudgePhase `db:"active_phase"`
+		CompileLog       *string              `db:"compile_log"`
 	}
 	if err := r.db.GetContext(ctx, &row, q, submissionID); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -237,14 +268,61 @@ func (r *Repository) FindViewDetail(ctx context.Context, submissionID uint64) (*
 		return nil, err
 	}
 	out := &submission.SubmissionViewRecord{
-		Submission:  row.Submission,
+		Submission:     row.Submission,
+		ProblemID:      row.ProblemID,
+		ProblemTitle:   row.ProblemTitle,
+		VersionNo:      row.VersionNo,
+		TotalCaseCount: row.TotalCaseCount,
+		Limits: protocol.ExecutionLimits{
+			TimeLimitMS:      row.TimeLimitMS,
+			WallLimitMS:      row.WallLimitMS,
+			MemoryLimitKB:    row.MemoryLimitKB,
+			OutputLimitBytes: row.OutputLimitBytes,
+		},
+		ExamID:      row.ExamID,
+		ExamTitle:   row.ExamTitle,
 		ExamOwnerID: row.ExamOwnerID,
 		ActivePhase: row.ActivePhase,
 		CompileLog:  row.CompileLog,
 	}
+
+	// 加载所有执行尝试历史（用于页面追踪重试与租约）
+	const attQ = `
+		SELECT attempt_no, status, phase, worker_id, lease_until, verdict, infra_error_code, started_at, finished_at
+		FROM judge_attempt
+		WHERE submission_id = ?
+		ORDER BY attempt_no ASC`
+	var attRows []struct {
+		AttemptNo      uint32                 `db:"attempt_no"`
+		Status         protocol.AttemptStatus `db:"status"`
+		Phase          *protocol.JudgePhase   `db:"phase"`
+		WorkerID       *string                `db:"worker_id"`
+		LeaseUntil     *time.Time             `db:"lease_until"`
+		Verdict        *protocol.Verdict      `db:"verdict"`
+		InfraErrorCode *string                `db:"infra_error_code"`
+		StartedAt      *time.Time             `db:"started_at"`
+		FinishedAt     *time.Time             `db:"finished_at"`
+	}
+	if err := r.db.SelectContext(ctx, &attRows, attQ, submissionID); err == nil {
+		out.Attempts = make([]submission.AttemptView, 0, len(attRows))
+		for _, a := range attRows {
+			out.Attempts = append(out.Attempts, submission.AttemptView{
+				AttemptNo:      a.AttemptNo,
+				Status:         a.Status,
+				Phase:          a.Phase,
+				WorkerID:       a.WorkerID,
+				LeaseUntil:     a.LeaseUntil,
+				Verdict:        a.Verdict,
+				InfraErrorCode: a.InfraErrorCode,
+				StartedAt:      a.StartedAt,
+				FinishedAt:     a.FinishedAt,
+			})
+		}
+	}
+
 	if row.ActiveAttemptID != nil {
 		const caseQ = `
-			SELECT tc.ordinal, tc.is_sample, cr.verdict, cr.cpu_ms, cr.wall_ms, cr.memory_kb, cr.sample_output_preview
+			SELECT tc.ordinal, tc.is_sample, tc.expected_key, cr.verdict, cr.cpu_ms, cr.wall_ms, cr.memory_kb, cr.sample_output_preview
 			FROM case_result cr
 			JOIN test_case tc ON tc.id = cr.test_case_id
 			WHERE cr.judge_attempt_id = ?
@@ -252,6 +330,7 @@ func (r *Repository) FindViewDetail(ctx context.Context, submissionID uint64) (*
 		var cases []struct {
 			Ordinal             uint16           `db:"ordinal"`
 			IsSample            bool             `db:"is_sample"`
+			ExpectedKey         string           `db:"expected_key"`
 			Verdict             protocol.Verdict `db:"verdict"`
 			CPUMS               uint32           `db:"cpu_ms"`
 			WallMS              uint32           `db:"wall_ms"`
@@ -261,13 +340,14 @@ func (r *Repository) FindViewDetail(ctx context.Context, submissionID uint64) (*
 		if err := r.db.SelectContext(ctx, &cases, caseQ, *row.ActiveAttemptID); err == nil {
 			for _, c := range cases {
 				out.Cases = append(out.Cases, submission.CaseResultView{
-					Ordinal:             c.Ordinal,
-					IsSample:            c.IsSample,
-					Verdict:             c.Verdict,
-					CPUMS:               c.CPUMS,
-					WallMS:              c.WallMS,
-					MemoryKB:            c.MemoryKB,
-					SampleOutputPreview: c.SampleOutputPreview,
+					Ordinal:      c.Ordinal,
+					IsSample:     c.IsSample,
+					Verdict:      c.Verdict,
+					CPUMS:        c.CPUMS,
+					WallMS:       c.WallMS,
+					MemoryKB:     c.MemoryKB,
+					ActualOutput: c.SampleOutputPreview,
+					ExpectedKey:  c.ExpectedKey,
 				})
 			}
 		}
@@ -275,23 +355,88 @@ func (r *Repository) FindViewDetail(ctx context.Context, submissionID uint64) (*
 	return out, nil
 }
 
-func (r *Repository) ListViews(ctx context.Context, filter submission.ListFilter) ([]submission.SubmissionViewRecord, int64, error) {
-	offset := (filter.Page - 1) * filter.Size
-	const countQ = `SELECT COUNT(*) FROM submission WHERE user_id = ?`
+func (r *Repository) ListViews(ctx context.Context, filter submission.ListFilter) ([]submission.SubmissionListItemDTO, int64, error) {
+	where := "WHERE 1=1"
+	args := make([]any, 0, 8)
+
+	// 对象级可见边界（BR-11）：默认仅本人；教师显式按自己考试过滤可查本场考试提交；不开放全站他人代码列表
+	if filter.ExamID != nil && (filter.ViewerRole == protocol.RoleTeacher || filter.ViewerRole == protocol.RoleAdmin) {
+		where += " AND e.id = ?"
+		args = append(args, *filter.ExamID)
+		if filter.ViewerRole == protocol.RoleTeacher {
+			where += " AND e.owner_id = ?"
+			args = append(args, filter.ViewerUserID)
+		}
+	} else {
+		where += " AND s.user_id = ?"
+		args = append(args, filter.ViewerUserID)
+		if filter.ExamID != nil {
+			where += " AND e.id = ?"
+			args = append(args, *filter.ExamID)
+		}
+	}
+
+	if filter.ContextType != nil && *filter.ContextType != "" {
+		where += " AND s.context_type = ?"
+		args = append(args, *filter.ContextType)
+	}
+	if filter.Status != nil && *filter.Status != "" {
+		where += " AND s.status = ?"
+		args = append(args, *filter.Status)
+	}
+	if filter.Verdict != nil && *filter.Verdict != "" {
+		where += " AND s.final_verdict = ?"
+		args = append(args, *filter.Verdict)
+	}
+	if filter.ProblemID != nil {
+		where += " AND pv.problem_id = ?"
+		args = append(args, *filter.ProblemID)
+	}
+
+	fromJoin := `
+		FROM submission s
+		JOIN problem_version pv ON pv.id = s.problem_version_id
+		JOIN problem p ON p.id = pv.problem_id
+		LEFT JOIN exam_record er ON er.id = s.exam_record_id
+		LEFT JOIN exam e ON e.id = er.exam_id `
+
 	var total int64
-	if err := r.db.GetContext(ctx, &total, countQ, filter.ViewerUserID); err != nil {
+	if err := r.db.GetContext(ctx, &total, `SELECT COUNT(*) `+fromJoin+where, args...); err != nil {
 		return nil, 0, err
 	}
-	const q = `SELECT id, user_id, context_type, problem_version_id, exam_record_id, paper_item_id, language,
-		environment_digest, version_content_hash, status, active_attempt_id, final_verdict, accepted_at, finished_at, updated_at
-		FROM submission WHERE user_id = ? ORDER BY id DESC LIMIT ? OFFSET ?`
-	var subs []submission.Submission
-	if err := r.db.SelectContext(ctx, &subs, q, filter.ViewerUserID, filter.Size, offset); err != nil {
+	offset := (filter.Page - 1) * filter.Size
+	listQ := `
+		SELECT s.id, pv.problem_id, p.title AS problem_title, e.title AS exam_title,
+			s.context_type, s.status, s.final_verdict, s.accepted_at, s.language ` +
+		fromJoin + where + ` ORDER BY s.id DESC LIMIT ? OFFSET ?`
+	listArgs := append(append([]any{}, args...), filter.Size, offset)
+	var rows []struct {
+		ID           uint64                    `db:"id"`
+		ProblemID    uint64                    `db:"problem_id"`
+		ProblemTitle string                    `db:"problem_title"`
+		ExamTitle    *string                   `db:"exam_title"`
+		ContextType  protocol.ContextType      `db:"context_type"`
+		Status       protocol.SubmissionStatus `db:"status"`
+		FinalVerdict *protocol.Verdict         `db:"final_verdict"`
+		AcceptedAt   time.Time                 `db:"accepted_at"`
+		Language     protocol.Language         `db:"language"`
+	}
+	if err := r.db.SelectContext(ctx, &rows, listQ, listArgs...); err != nil {
 		return nil, 0, err
 	}
-	out := make([]submission.SubmissionViewRecord, 0, len(subs))
-	for _, s := range subs {
-		out = append(out, submission.SubmissionViewRecord{Submission: s})
+	out := make([]submission.SubmissionListItemDTO, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, submission.SubmissionListItemDTO{
+			ID:           strconv.FormatUint(row.ID, 10),
+			ProblemID:    strconv.FormatUint(row.ProblemID, 10),
+			ProblemTitle: row.ProblemTitle,
+			ExamTitle:    row.ExamTitle,
+			ContextType:  row.ContextType,
+			Status:       row.Status,
+			Verdict:      row.FinalVerdict,
+			AcceptedAt:   row.AcceptedAt.UTC(),
+			Language:     row.Language,
+		})
 	}
 	return out, total, nil
 }

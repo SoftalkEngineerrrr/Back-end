@@ -22,6 +22,36 @@ func NewExamHandler(exams *ExamService, grading *GradingService) *ExamHandler {
 	return &ExamHandler{exams: exams, grading: grading}
 }
 
+// ListPapers 处理 GET /api/v1/teacher/papers。
+func (h *ExamHandler) ListPapers(c *gin.Context) {
+	teacher, _ := identity.PrincipalFromGin(c)
+	page, _ := strconv.Atoi(c.DefaultQuery("page", "1"))
+	size, _ := strconv.Atoi(c.DefaultQuery("size", "20"))
+	page, size = normalizeExamPage(page, size)
+	items, total, err := h.exams.ListPapers(c.Request.Context(), teacher, page, size)
+	if err != nil {
+		identity.RespondError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"items": items, "total": total, "page": page, "size": size})
+}
+
+// GetPaper 处理 GET /api/v1/teacher/papers/{id}。
+func (h *ExamHandler) GetPaper(c *gin.Context) {
+	teacher, _ := identity.PrincipalFromGin(c)
+	paperID, err := strconv.ParseUint(c.Param("id"), 10, 64)
+	if err != nil {
+		identity.RespondError(c, protocol.ErrValidation)
+		return
+	}
+	detail, err := h.exams.GetPaperDetail(c.Request.Context(), teacher, paperID)
+	if err != nil {
+		identity.RespondError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, detail)
+}
+
 type createPaperRequest struct {
 	Title string `json:"title" binding:"required,max=200"`
 }
@@ -39,13 +69,18 @@ func (h *ExamHandler) CreatePaper(c *gin.Context) {
 		identity.RespondError(c, err)
 		return
 	}
-	c.JSON(http.StatusCreated, gin.H{"paperId": strconv.FormatUint(p.ID, 10), "status": p.Status, "revision": p.Revision})
+	detail, err := h.exams.GetPaperDetail(c.Request.Context(), teacher, p.ID)
+	if err != nil {
+		identity.RespondError(c, err)
+		return
+	}
+	c.JSON(http.StatusCreated, detail)
 }
 
 type paperItemDTO struct {
-	ProblemVersionID string `json:"problemVersionId" binding:"required"`
-	Ordinal          uint16 `json:"ordinal" binding:"required"`
-	FullScore        string `json:"fullScore" binding:"required"`
+	ProblemVersionID string               `json:"problemVersionId" binding:"required"`
+	Ordinal          uint16               `json:"ordinal" binding:"required"`
+	FullScore        FlexibleDecimalScore `json:"fullScore" binding:"required"`
 }
 
 type updatePaperItemsRequest struct {
@@ -76,14 +111,49 @@ func (h *ExamHandler) UpdatePaperItems(c *gin.Context) {
 		items = append(items, PaperItem{
 			ProblemVersionID: vid,
 			Ordinal:          it.Ordinal,
-			FullScore:        it.FullScore,
+			FullScore:        string(it.FullScore),
 		})
 	}
 	if err := h.exams.UpdatePaperItems(c.Request.Context(), teacher, paperID, req.Revision, items); err != nil {
 		identity.RespondError(c, err)
 		return
 	}
-	c.Status(http.StatusNoContent)
+	detail, err := h.exams.GetPaperDetail(c.Request.Context(), teacher, paperID)
+	if err != nil {
+		identity.RespondError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, detail)
+}
+
+// ListTeacherExams 处理 GET /api/v1/teacher/exams。
+func (h *ExamHandler) ListTeacherExams(c *gin.Context) {
+	teacher, _ := identity.PrincipalFromGin(c)
+	page, _ := strconv.Atoi(c.DefaultQuery("page", "1"))
+	size, _ := strconv.Atoi(c.DefaultQuery("size", "20"))
+	page, size = normalizeExamPage(page, size)
+	items, total, err := h.exams.ListExamSummaries(c.Request.Context(), teacher, true, page, size)
+	if err != nil {
+		identity.RespondError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"items": items, "total": total, "page": page, "size": size})
+}
+
+// GetTeacherExam 处理 GET /api/v1/teacher/exams/{id}。
+func (h *ExamHandler) GetTeacherExam(c *gin.Context) {
+	teacher, _ := identity.PrincipalFromGin(c)
+	examID, err := strconv.ParseUint(c.Param("id"), 10, 64)
+	if err != nil {
+		identity.RespondError(c, protocol.ErrValidation)
+		return
+	}
+	draft, err := h.exams.GetExamDraft(c.Request.Context(), teacher, examID)
+	if err != nil {
+		identity.RespondError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, draft)
 }
 
 type createExamRequest struct {
@@ -111,7 +181,12 @@ func (h *ExamHandler) CreateExam(c *gin.Context) {
 		identity.RespondError(c, err)
 		return
 	}
-	c.JSON(http.StatusCreated, gin.H{"examId": strconv.FormatUint(e.ID, 10), "state": e.State})
+	draft, err := h.exams.GetExamDraft(c.Request.Context(), teacher, e.ID)
+	if err != nil {
+		identity.RespondError(c, err)
+		return
+	}
+	c.JSON(http.StatusCreated, draft)
 }
 
 type setMembersRequest struct {
@@ -144,7 +219,28 @@ func (h *ExamHandler) SetMembers(c *gin.Context) {
 		identity.RespondError(c, err)
 		return
 	}
-	c.Status(http.StatusNoContent)
+	draft, err := h.exams.GetExamDraft(c.Request.Context(), teacher, examID)
+	if err != nil {
+		identity.RespondError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, draft)
+}
+
+// CheckPublish 处理 GET /api/v1/teacher/exams/{id}/publish-check。
+func (h *ExamHandler) CheckPublish(c *gin.Context) {
+	teacher, _ := identity.PrincipalFromGin(c)
+	examID, err := strconv.ParseUint(c.Param("id"), 10, 64)
+	if err != nil {
+		identity.RespondError(c, protocol.ErrValidation)
+		return
+	}
+	check, err := h.exams.CheckExamPublish(c.Request.Context(), teacher, examID)
+	if err != nil {
+		identity.RespondError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, check)
 }
 
 // PublishExam 处理 POST /api/v1/teacher/exams/{id}/publish。
@@ -159,7 +255,7 @@ func (h *ExamHandler) PublishExam(c *gin.Context) {
 		identity.RespondError(c, err)
 		return
 	}
-	c.Status(http.StatusNoContent)
+	c.JSON(http.StatusOK, ExamPublishCheckDTO{OK: true, Problems: []ExamPublishCheckIssue{}})
 }
 
 type cancelExamRequest struct {
@@ -183,29 +279,26 @@ func (h *ExamHandler) CancelExam(c *gin.Context) {
 		identity.RespondError(c, err)
 		return
 	}
-	c.Status(http.StatusNoContent)
+	draft, err := h.exams.GetExamDraft(c.Request.Context(), teacher, examID)
+	if err != nil {
+		identity.RespondError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, draft)
 }
 
 // ListExams 处理 GET /api/v1/exams。
 func (h *ExamHandler) ListExams(c *gin.Context) {
 	p, _ := identity.PrincipalFromGin(c)
-	exams, dbNow, err := h.exams.ListExams(c.Request.Context(), p)
+	page, _ := strconv.Atoi(c.DefaultQuery("page", "1"))
+	size, _ := strconv.Atoi(c.DefaultQuery("size", "20"))
+	page, size = normalizeExamPage(page, size)
+	items, total, err := h.exams.ListExamSummaries(c.Request.Context(), p, false, page, size)
 	if err != nil {
 		identity.RespondError(c, err)
 		return
 	}
-	out := make([]gin.H, 0, len(exams))
-	for _, e := range exams {
-		out = append(out, gin.H{
-			"id":        strconv.FormatUint(e.ID, 10),
-			"title":     e.Title,
-			"state":     e.EffectiveState(dbNow),
-			"startAt":   e.StartAt.UTC().Format(time.RFC3339),
-			"endAt":     e.EndAt.UTC().Format(time.RFC3339),
-			"serverNow": dbNow.UTC().Format(time.RFC3339),
-		})
-	}
-	c.JSON(http.StatusOK, gin.H{"items": out})
+	c.JSON(http.StatusOK, gin.H{"items": items, "total": total, "page": page, "size": size})
 }
 
 // GetExam 处理 GET /api/v1/exams/{id}。
@@ -216,20 +309,12 @@ func (h *ExamHandler) GetExam(c *gin.Context) {
 		identity.RespondError(c, protocol.ErrValidation)
 		return
 	}
-	e, dbNow, err := h.exams.GetExam(c.Request.Context(), p, examID)
+	detail, err := h.exams.GetExamDetail(c.Request.Context(), p, examID)
 	if err != nil {
 		identity.RespondError(c, err)
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{
-		"id":             strconv.FormatUint(e.ID, 10),
-		"title":          e.Title,
-		"state":          e.EffectiveState(dbNow),
-		"startAt":        e.StartAt.UTC().Format(time.RFC3339),
-		"endAt":          e.EndAt.UTC().Format(time.RFC3339),
-		"serverNow":      dbNow.UTC().Format(time.RFC3339),
-		"feedbackPolicy": e.FeedbackPolicy,
-	})
+	c.JSON(http.StatusOK, detail)
 }
 
 // EnterExam 处理 POST /api/v1/exams/{id}/enter。
@@ -240,15 +325,15 @@ func (h *ExamHandler) EnterExam(c *gin.Context) {
 		identity.RespondError(c, protocol.ErrValidation)
 		return
 	}
-	rec, items, dbNow, err := h.exams.EnterExam(c.Request.Context(), p, examID)
+	rec, _, eff, dbNow, err := h.exams.EnterExam(c.Request.Context(), p, examID)
 	if err != nil {
 		identity.RespondError(c, err)
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{
 		"examRecordId": strconv.FormatUint(rec.ID, 10),
-		"serverNow":    dbNow.UTC().Format(time.RFC3339),
-		"paperItems":   items,
+		"serverTime":   dbNow.UTC().Format(time.RFC3339Nano),
+		"state":        eff,
 	})
 }
 
@@ -265,7 +350,7 @@ func (h *ExamHandler) GetExamProblem(c *gin.Context) {
 		identity.RespondError(c, protocol.ErrValidation)
 		return
 	}
-	detail, err := h.exams.GetExamProblem(c.Request.Context(), p, examID, problemID)
+	detail, err := h.exams.GetExamProblemView(c.Request.Context(), p, examID, problemID)
 	if err != nil {
 		identity.RespondError(c, err)
 		return
@@ -301,7 +386,12 @@ func (h *ExamHandler) PublishGrades(c *gin.Context) {
 		identity.RespondError(c, err)
 		return
 	}
-	c.Status(http.StatusNoContent)
+	summary, err := h.grading.PreviewGrades(c.Request.Context(), teacher, examID)
+	if err != nil {
+		identity.RespondError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, summary)
 }
 
 // GetMyGrade 处理 GET /api/v1/exams/{id}/my-grade。

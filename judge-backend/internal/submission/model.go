@@ -43,12 +43,13 @@ type SubmitCommand struct {
 	SourceCode string
 }
 
-// SubmitResult 为提交接收响应 DTO（对应 §6.1 202 Accepted）。
+// SubmitResult 为提交接收响应 DTO（对应 §6.1 202 Accepted 与前端 SubmitResponse）。
 type SubmitResult struct {
 	SubmissionID string                    `json:"submissionId"`
 	Status       protocol.SubmissionStatus `json:"status"`
 	AcceptedAt   time.Time                 `json:"acceptedAt"`
 	PollAfterMS  int                       `json:"pollAfterMs"`
+	RequestID    string                    `json:"requestId"`
 }
 
 // ComputeRequestHash 计算规范化请求载荷 SHA-256（保留源码空白，不做改变程序含义的格式化，对应 §4.8.1）。
@@ -94,6 +95,7 @@ type SubmissionAuthContext struct {
 	IsExamContext      bool
 	IsExamMember       bool
 	ExamWindowOpen     bool
+	AllowedLanguages   []protocol.Language
 	UserPendingCount   int
 	GlobalPendingCount int
 	MaxGlobalPending   int
@@ -105,24 +107,36 @@ type SubmissionPolicy struct{}
 
 // Validate 按 D1..D7 顺序执行纯函数校验（对应 §8.2 BP-01..BP-08）。
 func (SubmissionPolicy) Validate(cmd SubmitCommand, ctx SubmissionAuthContext, dbNow time.Time) error {
-	// D1: 参数合法？(源码 UTF-8 1..65536 字节，语言 CPP17)
+	// D1: 参数合法？(源码 UTF-8 1..65536 字节，语言在受支持集合中)
 	if len(cmd.SourceCode) == 0 || len(cmd.SourceCode) > 65536 || strings.TrimSpace(cmd.SourceCode) == "" {
 		return fmt.Errorf("%w: sourceCode must be 1..65536 bytes", protocol.ErrValidation)
 	}
-	if cmd.Language != protocol.LangCPP17 {
+	if !protocol.IsSupportedLanguage(cmd.Language) {
 		return fmt.Errorf("%w: unsupported language", protocol.ErrValidation)
 	}
 	// D4: 有资源访问权限？
 	if !ctx.HasProblemAccess {
 		return protocol.ErrNotFound
 	}
-	// D5/D6: 考试上下文下校验名单、状态与 DB 时间窗口 [start_at, end_at)
+	// D5/D6: 考试上下文下校验名单、状态、DB 时间窗口 [start_at, end_at) 与考试允许语言
 	if ctx.IsExamContext {
 		if !ctx.IsExamMember {
 			return protocol.ErrForbidden
 		}
 		if !ctx.ExamWindowOpen {
 			return protocol.ErrExamNotActive
+		}
+		if len(ctx.AllowedLanguages) > 0 {
+			allowed := false
+			for _, l := range ctx.AllowedLanguages {
+				if l == cmd.Language {
+					allowed = true
+					break
+				}
+			}
+			if !allowed {
+				return fmt.Errorf("%w: language %s not allowed in this exam", protocol.ErrValidation, cmd.Language)
+			}
 		}
 	}
 	// D7: 配额与间隔允许？(单用户最多 3 个非终态、最短 2 秒间隔、全局 < max_pending，对应 NFR-02、§4.8.6)
@@ -138,35 +152,75 @@ func (SubmissionPolicy) Validate(cmd SubmitCommand, ctx SubmissionAuthContext, d
 	return nil
 }
 
-// CaseResultView 为受策略过滤后返回给客户端的测试点结果 DTO（对应 UC-05、BR-08、BR-12）。
+// CaseResultView 为受策略过滤后返回给客户端的测试点结果 DTO（对齐前端 CaseResultView，对应 UC-05、BR-08、BR-12）。
 type CaseResultView struct {
-	Ordinal             uint16           `json:"ordinal"`
-	IsSample            bool             `json:"isSample"`
-	Verdict             protocol.Verdict `json:"verdict"`
-	CPUMS               uint32           `json:"cpuMs"`
-	WallMS              uint32           `json:"wallMs"`
-	MemoryKB            uint32           `json:"memoryKb"`
-	SampleOutputPreview *string          `json:"sampleOutputPreview,omitempty"` // 隐藏测试点强制置 nil
+	Ordinal        uint16           `json:"ordinal"`
+	Verdict        protocol.Verdict `json:"verdict"`
+	CPUMS          uint32           `json:"cpuMs"`
+	WallMS         uint32           `json:"wallMs,omitempty"`
+	MemoryKB       uint32           `json:"memoryKb"`
+	IsSample       bool             `json:"isSample"`
+	ExpectedOutput *string          `json:"expectedOutput"`
+	ActualOutput   *string          `json:"actualOutput"`
+	Truncated      bool             `json:"truncated"`
+	ExpectedKey    string           `json:"-"` // 内部制品键，绝不序列化返回前端
 }
 
-// SubmissionView 为查询提交详情的脱敏 DTO（对应 R04、S04、§6.1 GET /submissions/{id}）。
+// AttemptView 对齐前端 AttemptView，展示提交的执行尝试历史与租约记录。
+type AttemptView struct {
+	AttemptNo      uint32                 `json:"attemptNo"`
+	Status         protocol.AttemptStatus `json:"status"`
+	Phase          *protocol.JudgePhase   `json:"phase"`
+	WorkerID       *string                `json:"workerId"`
+	LeaseUntil     *time.Time             `json:"leaseUntil"`
+	Verdict        *protocol.Verdict      `json:"verdict"`
+	InfraErrorCode *string                `json:"infraErrorCode"`
+	StartedAt      *time.Time             `json:"startedAt"`
+	FinishedAt     *time.Time             `json:"finishedAt"`
+}
+
+// SubmissionView 对齐前端 SubmissionDetail（对应 R04、S04、§6.1 GET /submissions/{id}）。
 type SubmissionView struct {
 	ID                 string                    `json:"id"`
-	UserID             string                    `json:"userId"`
+	ProblemID          string                    `json:"problemId"`
+	ProblemTitle       string                    `json:"problemTitle"`
+	ExamID             *string                   `json:"examId"`
+	ExamTitle          *string                   `json:"examTitle"`
 	ContextType        protocol.ContextType      `json:"contextType"`
-	ProblemVersionID   string                    `json:"problemVersionId"`
 	Language           protocol.Language         `json:"language"`
-	SourceCode         string                    `json:"sourceCode,omitempty"`
-	EnvironmentDigest  string                    `json:"environmentDigest"`
-	VersionContentHash string                    `json:"versionContentHash"`
+	SourceCode         string                    `json:"sourceCode"`
 	Status             protocol.SubmissionStatus `json:"status"`
-	Phase              *protocol.JudgePhase      `json:"phase,omitempty"`
-	FinalVerdict       *protocol.Verdict         `json:"finalVerdict,omitempty"`
-	CompileLog         *string                   `json:"compileLog,omitempty"`
+	Phase              *protocol.JudgePhase      `json:"phase"`
+	Verdict            *protocol.Verdict         `json:"verdict"`
 	AcceptedAt         time.Time                 `json:"acceptedAt"`
-	FinishedAt         *time.Time                `json:"finishedAt,omitempty"`
 	UpdatedAt          time.Time                 `json:"updatedAt"`
-	CaseResults        []CaseResultView          `json:"caseResults,omitempty"`
+	FinishedAt         *time.Time                `json:"finishedAt"`
+	RetryAt            *time.Time                `json:"retryAt"`
+	RetryCount         uint8                     `json:"retryCount"`
+	VersionNo          uint32                    `json:"versionNo"`
+	VersionContentHash string                    `json:"versionContentHash"`
+	EnvironmentDigest  string                    `json:"environmentDigest"`
+	Limits             protocol.ExecutionLimits  `json:"limits"`
+	TotalCaseCount     int                       `json:"totalCaseCount"`
+	Cases              []CaseResultView          `json:"cases"`
+	Attempts           []AttemptView             `json:"attempts"`
+	CompileLog         *string                   `json:"compileLog"`
+	VerdictReason      *string                   `json:"verdictReason"`
+	PollAfterMS        int                       `json:"pollAfterMs"`
+	PolicyNote         *string                   `json:"policyNote"`
+}
+
+// SubmissionListItemDTO 对齐前端 SubmissionListItem（对应 GET /submissions）。
+type SubmissionListItemDTO struct {
+	ID           string                    `json:"id"`
+	ProblemID    string                    `json:"problemId"`
+	ProblemTitle string                    `json:"problemTitle"`
+	ExamTitle    *string                   `json:"examTitle"`
+	ContextType  protocol.ContextType      `json:"contextType"`
+	Status       protocol.SubmissionStatus `json:"status"`
+	Verdict      *protocol.Verdict         `json:"verdict"`
+	AcceptedAt   time.Time                 `json:"acceptedAt"`
+	Language     protocol.Language         `json:"language"`
 }
 
 // OutboxEvent 对应数据表 outbox_event（§4.8.2、§5.3.14）。

@@ -6,6 +6,8 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"strconv"
+	"time"
 
 	"github.com/jmoiron/sqlx"
 )
@@ -106,4 +108,62 @@ func (r *MySQLAuditRepository) Record(ctx context.Context, ext sqlx.ExecerContex
 		entry.RequestID,
 	)
 	return err
+}
+
+// AuditLogView 为管理员只读查询审计日志的脱敏 DTO（对应 §6.1 GET /admin/audit）。
+type AuditLogView struct {
+	ID         string    `json:"id"`
+	ActorName  string    `json:"actorName"`
+	Action     string    `json:"action"`
+	TargetType string    `json:"targetType"`
+	TargetID   string    `json:"targetId"`
+	Detail     string    `json:"detail"`
+	CreatedAt  time.Time `json:"createdAt"`
+}
+
+// ListAuditLogs 分页查询只增审计日志（按时间倒序，禁止修改/删除）。
+func (r *MySQLAuditRepository) ListAuditLogs(ctx context.Context, db *sqlx.DB, page, size int) ([]AuditLogView, int64, error) {
+	if page <= 0 {
+		page = 1
+	}
+	if size <= 0 || size > 100 {
+		size = 20
+	}
+	var total int64
+	if err := db.GetContext(ctx, &total, `SELECT COUNT(*) FROM audit_log`); err != nil {
+		return nil, 0, err
+	}
+	offset := (page - 1) * size
+	const q = `
+		SELECT a.id, COALESCE(u.display_name, a.actor_service, 'system') AS actor_name,
+			a.action, a.target_type, a.target_id, CAST(a.detail_json AS CHAR) AS detail, a.created_at
+		FROM audit_log a
+		LEFT JOIN app_user u ON u.id = a.actor_user_id
+		ORDER BY a.id DESC
+		LIMIT ? OFFSET ?`
+	var rows []struct {
+		ID         uint64    `db:"id"`
+		ActorName  string    `db:"actor_name"`
+		Action     string    `db:"action"`
+		TargetType string    `db:"target_type"`
+		TargetID   uint64    `db:"target_id"`
+		Detail     string    `db:"detail"`
+		CreatedAt  time.Time `db:"created_at"`
+	}
+	if err := db.SelectContext(ctx, &rows, q, size, offset); err != nil {
+		return nil, 0, err
+	}
+	out := make([]AuditLogView, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, AuditLogView{
+			ID:         strconv.FormatUint(row.ID, 10),
+			ActorName:  row.ActorName,
+			Action:     row.Action,
+			TargetType: row.TargetType,
+			TargetID:   strconv.FormatUint(row.TargetID, 10),
+			Detail:     row.Detail,
+			CreatedAt:  row.CreatedAt.UTC(),
+		})
+	}
+	return out, total, nil
 }

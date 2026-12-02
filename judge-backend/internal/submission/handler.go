@@ -3,6 +3,7 @@ package submission
 import (
 	"net/http"
 	"strconv"
+	"strings"
 
 	"github.com/gin-gonic/gin"
 
@@ -83,23 +84,48 @@ func (h *QueryHandler) List(c *gin.Context) {
 	p, _ := identity.PrincipalFromGin(c)
 	page, _ := strconv.Atoi(c.DefaultQuery("page", "1"))
 	size, _ := strconv.Atoi(c.DefaultQuery("size", "20"))
+	if page <= 0 {
+		page = 1
+	}
+	if size <= 0 || size > 100 {
+		size = 20
+	}
 
 	var examID, problemID *uint64
-	if raw := c.Query("examId"); raw != "" {
+	if raw := strings.TrimSpace(c.Query("examId")); raw != "" {
 		if id, err := strconv.ParseUint(raw, 10, 64); err == nil {
 			examID = &id
 		}
 	}
-	if raw := c.Query("problemId"); raw != "" {
+	if raw := strings.TrimSpace(c.Query("problemId")); raw != "" {
 		if id, err := strconv.ParseUint(raw, 10, 64); err == nil {
 			problemID = &id
 		}
 	}
+	var ctxType *protocol.ContextType
+	if raw := strings.TrimSpace(c.Query("context")); raw != "" {
+		ct := protocol.ContextType(raw)
+		ctxType = &ct
+	}
+	var status *protocol.SubmissionStatus
+	if raw := strings.TrimSpace(c.Query("status")); raw != "" {
+		st := protocol.SubmissionStatus(raw)
+		status = &st
+	}
+	var verdict *protocol.Verdict
+	if raw := strings.TrimSpace(c.Query("verdict")); raw != "" {
+		vd := protocol.Verdict(raw)
+		verdict = &vd
+	}
+
 	items, total, err := h.svc.ListSubmissions(c.Request.Context(), p, ListFilter{
-		ExamID:    examID,
-		ProblemID: problemID,
-		Page:      page,
-		Size:      size,
+		ContextType: ctxType,
+		Status:      status,
+		Verdict:     verdict,
+		ExamID:      examID,
+		ProblemID:   problemID,
+		Page:        page,
+		Size:        size,
 	})
 	if err != nil {
 		identity.RespondError(c, err)

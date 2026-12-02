@@ -14,6 +14,7 @@ import (
 type UserRepository interface {
 	FindByUsername(ctx context.Context, username string) (*User, error)
 	FindByID(ctx context.Context, id uint64) (*User, error)
+	ListUsers(ctx context.Context, role *protocol.UserRole, activeOnly bool, page, size int) ([]User, int64, error)
 	Create(ctx context.Context, ext sqlx.ExecerContext, u *User) (uint64, error)
 	UpdateStatus(ctx context.Context, ext sqlx.ExecerContext, userID uint64, status protocol.UserStatus) error
 }

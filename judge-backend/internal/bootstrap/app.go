@@ -67,12 +67,12 @@ func RunAPI(ctx context.Context, cfg APIConfig, logger *slog.Logger) error {
 
 	subRepo := submysql.NewRepository(db, cfg.TrustedEnvDigest)
 	subSvc := submission.NewSubmissionService(db, subRepo, subRepo, cfg.TrustedEnvDigest)
-	querySvc := submission.NewAuthorizedQueryService(subRepo)
+	querySvc := submission.NewAuthorizedQueryService(subRepo, artStore)
 
 	valSvc := problem.NewReferenceValidationService(db, probRepo, subSvc)
 
 	examRepo := exammysql.NewRepository(db)
-	examSvc := exam.NewExamService(db, examRepo, auditRepo, cfg.TrustedEnvDigest)
+	examSvc := exam.NewExamService(db, examRepo, artStore, auditRepo, cfg.TrustedEnvDigest)
 	gradingSvc := exam.NewGradingService(db, examRepo, examRepo, auditRepo)
 
 	judgeRepo := judgemysql.NewRepository(db)
@@ -82,7 +82,9 @@ func RunAPI(ctx context.Context, cfg APIConfig, logger *slog.Logger) error {
 
 	// 2. 组装 HTTP 边界处理器
 	authHandler := identity.NewAuthHandler(idSvc, cfg.CookieSecure)
-	adminUserHandler := identity.NewAdminUserHandler(idSvc)
+	adminUserHandler := identity.NewAdminUserHandler(idSvc, func(ctx context.Context, page, size int) ([]logging.AuditLogView, int64, error) {
+		return auditRepo.ListAuditLogs(ctx, db, page, size)
+	})
 	probHandler := problem.NewProblemHandler(probSvc, valSvc)
 	examHandler := exam.NewExamHandler(examSvc, gradingSvc)
 	subHandler := submission.NewSubmissionHandler(subSvc)
@@ -226,21 +228,31 @@ func registerPublicRoutes(
 		authed.GET("/exams/:id/problems/:problemId", ex.GetExamProblem)
 		authed.GET("/exams/:id/my-grade", ex.GetMyGrade)
 
-		// 教师端路由
+		// 教师端路由（教师或管理员可访问，细粒度资源归属在服务层二次校验）
 		teacher := authed.Group("/teacher")
-		teacher.Use(identity.RequireRoles(protocol.RoleTeacher))
+		teacher.Use(identity.RequireRoles(protocol.RoleTeacher, protocol.RoleAdmin))
 		{
+			teacher.GET("/problems", prob.ListTeacherProblems)
 			teacher.POST("/problems", prob.Create)
 			teacher.POST("/problems/:id/versions", prob.ForkVersion)
+			teacher.GET("/problem-versions/:id", prob.GetVersion)
 			teacher.PUT("/problem-versions/:id", prob.UpdateVersion)
 			teacher.POST("/problem-versions/:id/cases", prob.UploadCase)
 			teacher.POST("/problem-versions/:id/validate", prob.ValidateVersion)
 			teacher.POST("/problems/:id/publish", prob.Publish)
+			teacher.GET("/ready-versions", prob.ListReadyVersions)
+			teacher.GET("/students", adminUser.ListStudents)
 
+			teacher.GET("/papers", ex.ListPapers)
+			teacher.GET("/papers/:id", ex.GetPaper)
 			teacher.POST("/papers", ex.CreatePaper)
 			teacher.PUT("/papers/:id/items", ex.UpdatePaperItems)
+
+			teacher.GET("/exams", ex.ListTeacherExams)
+			teacher.GET("/exams/:id", ex.GetTeacherExam)
 			teacher.POST("/exams", ex.CreateExam)
 			teacher.PUT("/exams/:id/members", ex.SetMembers)
+			teacher.GET("/exams/:id/publish-check", ex.CheckPublish)
 			teacher.POST("/exams/:id/publish", ex.PublishExam)
 			teacher.POST("/exams/:id/cancel", ex.CancelExam)
 			teacher.GET("/exams/:id/grades", ex.PreviewGrades)
@@ -251,10 +263,12 @@ func registerPublicRoutes(
 		admin := authed.Group("/admin")
 		admin.Use(identity.RequireRoles(protocol.RoleAdmin))
 		{
+			admin.GET("/users", adminUser.ListUsers)
 			admin.POST("/users", adminUser.CreateUser)
 			admin.PATCH("/users/:id/status", adminUser.UpdateUserStatus)
 			admin.GET("/judge/tasks", adminJudge.ListTasks)
 			admin.POST("/submissions/:id/recover", adminJudge.RecoverSubmission)
+			admin.GET("/audit", adminUser.ListAudit)
 		}
 	}
 }

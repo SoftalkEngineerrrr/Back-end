@@ -51,12 +51,13 @@ func NewIdentityService(
 	}
 }
 
-// LoginResult 返回会话原始令牌（仅用于写入 HttpOnly Cookie）、CSRF 令牌与用户概要。
+// LoginResult 返回会话原始令牌（仅用于写入 HttpOnly Cookie）、CSRF 令牌、服务端 UTC 时间与用户概要。
 type LoginResult struct {
-	RawToken  string
-	CSRFToken string
-	User      *User
-	ExpiresAt time.Time
+	RawToken   string
+	CSRFToken  string
+	User       *User
+	ServerTime time.Time
+	ExpiresAt  time.Time
 }
 
 // Login 验证账户密码并签发服务端随机令牌会话（对应 UC-01、§4.2、§5.3.2）。
@@ -95,11 +96,43 @@ func (s *IdentityService) Login(ctx context.Context, username, password string) 
 	}
 
 	return &LoginResult{
-		RawToken:  rawToken,
-		CSRFToken: s.DeriveCSRFToken(tokenHash),
-		User:      u,
-		ExpiresAt: expiresAt,
+		RawToken:   rawToken,
+		CSRFToken:  s.DeriveCSRFToken(tokenHash),
+		User:       u,
+		ServerTime: dbNow.UTC(),
+		ExpiresAt:  expiresAt,
 	}, nil
+}
+
+// ServerNow 返回数据库基准 UTC 时间，供前端倒计时校准（对应 BR-01、§6.3）。
+func (s *IdentityService) ServerNow(ctx context.Context) (time.Time, error) {
+	if s.db == nil {
+		return time.Now().UTC(), nil
+	}
+	return mysql.NowUTC(ctx, s.db)
+}
+
+// GetUserByID 按 ID 查询用户概要。
+func (s *IdentityService) GetUserByID(ctx context.Context, id uint64) (*User, error) {
+	return s.users.FindByID(ctx, id)
+}
+
+// ListUsers 分页查询系统账户列表（对应 §6.1 GET /admin/users）。
+func (s *IdentityService) ListUsers(ctx context.Context, page, size int) ([]User, int64, error) {
+	if page <= 0 {
+		page = 1
+	}
+	if size <= 0 || size > 100 {
+		size = 20
+	}
+	return s.users.ListUsers(ctx, nil, false, page, size)
+}
+
+// ListActiveStudents 查询所有启用状态的学生账户（对应 GET /teacher/students）。
+func (s *IdentityService) ListActiveStudents(ctx context.Context) ([]User, error) {
+	role := protocol.RoleStudent
+	users, _, err := s.users.ListUsers(ctx, &role, true, 1, 100)
+	return users, err
 }
 
 // Logout 撤销当前会话（对应 UC-01、§6.1 POST /auth/logout）。

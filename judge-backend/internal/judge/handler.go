@@ -224,7 +224,7 @@ func (h *AdminJudgeHandler) RecoverSubmission(c *gin.Context) {
 		identity.RespondError(c, protocol.ErrValidation)
 		return
 	}
-	newAttemptID, alreadyRecovered, err := h.recovery.AdminRecoverSubmission(c.Request.Context(), admin, subID, req.Reason)
+	newAttemptID, attemptNo, alreadyRecovered, err := h.recovery.AdminRecoverSubmission(c.Request.Context(), admin, subID, req.Reason)
 	if err != nil {
 		identity.RespondError(c, err)
 		return
@@ -232,6 +232,8 @@ func (h *AdminJudgeHandler) RecoverSubmission(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{
 		"submissionId":     strconv.FormatUint(subID, 10),
 		"newAttemptId":     strconv.FormatUint(newAttemptID, 10),
+		"attemptNo":        attemptNo,
+		"status":           protocol.SubmissionQueued,
 		"alreadyRecovered": alreadyRecovered,
 	})
 }

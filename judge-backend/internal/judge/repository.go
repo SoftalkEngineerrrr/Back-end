@@ -50,17 +50,24 @@ type TaskFilter struct {
 	Size   int
 }
 
-// AdminTaskSummary 为管理员排查故障返回的提交与最新尝试摘要（对应 UC-11、§6.1）。
+// AdminTaskSummary 为管理员排查故障返回的提交与最新尝试摘要（对齐前端 JudgeTaskRow，对应 UC-11、§6.1）。
 type AdminTaskSummary struct {
 	SubmissionID   string                    `json:"submissionId"`
+	ProblemTitle   string                    `json:"problemTitle"`
 	UserID         string                    `json:"userId"`
 	ContextType    protocol.ContextType      `json:"contextType"`
 	Status         protocol.SubmissionStatus `json:"status"`
+	Phase          *protocol.JudgePhase      `json:"phase"`
+	AttemptNo      uint32                    `json:"attemptNo"`
+	WorkerID       *string                   `json:"workerId"`
+	LeaseUntil     *time.Time                `json:"leaseUntil"`
+	Verdict        *protocol.Verdict         `json:"verdict"`
 	FinalVerdict   *protocol.Verdict         `json:"finalVerdict,omitempty"`
 	RetryCount     uint8                     `json:"retryCount"`
 	ActiveAttempt  *string                   `json:"activeAttemptId,omitempty"`
 	AttemptStatus  *protocol.AttemptStatus   `json:"attemptStatus,omitempty"`
-	InfraErrorCode *string                   `json:"infraErrorCode,omitempty"`
+	InfraErrorCode *string                   `json:"infraErrorCode"`
+	AcceptedAt     time.Time                 `json:"acceptedAt"`
 	UpdatedAt      time.Time                 `json:"updatedAt"`
 }
 
@@ -82,5 +89,5 @@ type JudgeRepository interface {
 	RepublishOutboxForAttempt(ctx context.Context, tx *sqlx.Tx, attemptID uint64, dbNow time.Time) error
 
 	ListTasks(ctx context.Context, filter TaskFilter) ([]AdminTaskSummary, int64, error)
-	RecoverFailedSubmission(ctx context.Context, tx *sqlx.Tx, submissionID uint64, dbNow time.Time) (newAttemptID uint64, alreadyRecovered bool, err error)
+	RecoverFailedSubmission(ctx context.Context, tx *sqlx.Tx, submissionID uint64, dbNow time.Time) (newAttemptID uint64, attemptNo uint32, alreadyRecovered bool, err error)
 }

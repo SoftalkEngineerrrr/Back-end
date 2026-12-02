@@ -102,3 +102,82 @@ func ValidateDraftForPublish(v *ProblemVersion, cases []TestCase) error {
 	}
 	return nil
 }
+
+// ProblemSummaryDTO 对齐前端 ProblemSummary（对应 GET /problems 与 GET /teacher/problems）。
+type ProblemSummaryDTO struct {
+	ID               string                     `json:"id"`
+	Title            string                     `json:"title"`
+	Visibility       protocol.ProblemVisibility `json:"visibility"`
+	Status           protocol.ProblemStatus     `json:"status"`
+	Difficulty       protocol.Difficulty        `json:"difficulty"`
+	CurrentVersionNo *uint32                    `json:"currentVersionNo"`
+	OwnerName        string                     `json:"ownerName"`
+	UpdatedAt        time.Time                  `json:"updatedAt"`
+	LatestVersionID  *string                    `json:"latestVersionId,omitempty"`
+}
+
+// ReadyVersionOptionDTO 对齐前端 ReadyVersionOption（对应 GET /teacher/ready-versions）。
+type ReadyVersionOptionDTO struct {
+	VersionID  string              `json:"versionId"`
+	ProblemID  string              `json:"problemId"`
+	Title      string              `json:"title"`
+	VersionNo  uint32              `json:"versionNo"`
+	Difficulty protocol.Difficulty `json:"difficulty"`
+}
+
+// SampleCaseDTO 表示学生可见的公开样例原文（严禁返回隐藏测试点，对应 BR-08）。
+type SampleCaseDTO struct {
+	Ordinal        uint16 `json:"ordinal"`
+	Input          string `json:"input"`
+	ExpectedOutput string `json:"expectedOutput"`
+}
+
+// ProblemDetailDTO 对齐前端 ProblemDetail（对应 GET /problems/{id}）。
+type ProblemDetailDTO struct {
+	ID                string                   `json:"id"`
+	Title             string                   `json:"title"`
+	VersionID         string                   `json:"versionId"`
+	VersionNo         uint32                   `json:"versionNo"`
+	StatementMarkdown string                   `json:"statementMarkdown"`
+	Difficulty        protocol.Difficulty      `json:"difficulty"`
+	CheckerType       protocol.CheckerType     `json:"checkerType"`
+	Limits            protocol.ExecutionLimits `json:"limits"`
+	Samples           []SampleCaseDTO          `json:"samples"`
+	Language          protocol.Language        `json:"language"`
+	Languages         []protocol.Language      `json:"languages"`
+	FeedbackPolicy    string                   `json:"feedbackPolicy"`
+	HasVisibleCases   bool                     `json:"hasVisibleCases"`
+	OwnerName         string                   `json:"ownerName"`
+	Organization      string                   `json:"organization"`
+	FullScore         *float64                 `json:"fullScore"`
+}
+
+// CaseMetaDTO 对齐前端 CaseMeta（仅元数据与摘要，不泄露文件路径）。
+type CaseMetaDTO struct {
+	ID            string `json:"id"`
+	Ordinal       uint16 `json:"ordinal"`
+	IsSample      bool   `json:"isSample"`
+	InputBytes    uint32 `json:"inputBytes"`
+	ExpectedBytes uint32 `json:"expectedBytes"`
+	InputHash     string `json:"inputHash"`
+	ExpectedHash  string `json:"expectedHash"`
+}
+
+// ProblemVersionDraftDTO 对齐前端 ProblemVersionDraft（对应教师版本管理全链路）。
+type ProblemVersionDraftDTO struct {
+	ID                     string                   `json:"id"`
+	ProblemID              string                   `json:"problemId"`
+	ProblemTitle           string                   `json:"problemTitle"`
+	VersionNo              uint32                   `json:"versionNo"`
+	Status                 protocol.VersionStatus   `json:"status"`
+	Revision               uint32                   `json:"revision"`
+	StatementMarkdown      string                   `json:"statementMarkdown"`
+	Difficulty             protocol.Difficulty      `json:"difficulty"`
+	CheckerType            protocol.CheckerType     `json:"checkerType"`
+	Limits                 protocol.ExecutionLimits `json:"limits"`
+	Cases                  []CaseMetaDTO            `json:"cases"`
+	ContentHash            *string                  `json:"contentHash"`
+	ValidationSubmissionID *string                  `json:"validationSubmissionId"`
+	ValidationNote         *string                  `json:"validationNote"`
+	ReadyAt                *time.Time               `json:"readyAt"`
+}

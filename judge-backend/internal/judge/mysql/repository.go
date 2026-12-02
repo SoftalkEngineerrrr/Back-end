@@ -378,30 +378,46 @@ func (r *Repository) RepublishOutboxForAttempt(ctx context.Context, tx *sqlx.Tx,
 }
 
 func (r *Repository) ListTasks(ctx context.Context, filter judge.TaskFilter) ([]judge.AdminTaskSummary, int64, error) {
+	where := "WHERE 1=1"
+	args := make([]any, 0, 3)
+	if filter.Status != nil && *filter.Status != "" {
+		where += " AND s.status = ?"
+		args = append(args, *filter.Status)
+	}
 	offset := (filter.Page - 1) * filter.Size
 	var total int64
-	if err := r.db.GetContext(ctx, &total, `SELECT COUNT(*) FROM submission`); err != nil {
+	if err := r.db.GetContext(ctx, &total, `SELECT COUNT(*) FROM submission s `+where, args...); err != nil {
 		return nil, 0, err
 	}
-	const q = `
-		SELECT s.id, s.user_id, s.context_type, s.status, s.final_verdict, s.retry_count,
-			s.active_attempt_id, ja.status AS attempt_status, ja.infra_error_code, s.updated_at
+	q := `
+		SELECT s.id, p.title AS problem_title, s.user_id, s.context_type, s.status, s.final_verdict, s.retry_count,
+			s.active_attempt_id, COALESCE(ja.attempt_no, 1) AS attempt_no, ja.status AS attempt_status,
+			ja.phase, ja.worker_id, ja.lease_until, ja.infra_error_code, s.accepted_at, s.updated_at
 		FROM submission s
-		LEFT JOIN judge_attempt ja ON ja.id = s.active_attempt_id
+		JOIN problem_version pv ON pv.id = s.problem_version_id
+		JOIN problem p ON p.id = pv.problem_id
+		LEFT JOIN judge_attempt ja ON ja.id = s.active_attempt_id ` + where + `
 		ORDER BY s.id DESC LIMIT ? OFFSET ?`
+	listArgs := append(append([]any{}, args...), filter.Size, offset)
 	var rows []struct {
 		ID             uint64                    `db:"id"`
+		ProblemTitle   string                    `db:"problem_title"`
 		UserID         uint64                    `db:"user_id"`
 		ContextType    protocol.ContextType      `db:"context_type"`
 		Status         protocol.SubmissionStatus `db:"status"`
 		FinalVerdict   *protocol.Verdict         `db:"final_verdict"`
 		RetryCount     uint8                     `db:"retry_count"`
 		ActiveAttempt  *uint64                   `db:"active_attempt_id"`
+		AttemptNo      uint32                    `db:"attempt_no"`
 		AttemptStatus  *protocol.AttemptStatus   `db:"attempt_status"`
+		Phase          *protocol.JudgePhase      `db:"phase"`
+		WorkerID       *string                   `db:"worker_id"`
+		LeaseUntil     *time.Time                `db:"lease_until"`
 		InfraErrorCode *string                   `db:"infra_error_code"`
+		AcceptedAt     time.Time                 `db:"accepted_at"`
 		UpdatedAt      time.Time                 `db:"updated_at"`
 	}
-	if err := r.db.SelectContext(ctx, &rows, q, filter.Size, offset); err != nil {
+	if err := r.db.SelectContext(ctx, &rows, q, listArgs...); err != nil {
 		return nil, 0, err
 	}
 	out := make([]judge.AdminTaskSummary, 0, len(rows))
@@ -413,25 +429,32 @@ func (r *Repository) ListTasks(ctx context.Context, filter judge.TaskFilter) ([]
 		}
 		out = append(out, judge.AdminTaskSummary{
 			SubmissionID:   strconv.FormatUint(r.ID, 10),
+			ProblemTitle:   r.ProblemTitle,
 			UserID:         strconv.FormatUint(r.UserID, 10),
 			ContextType:    r.ContextType,
 			Status:         r.Status,
+			Phase:          r.Phase,
+			AttemptNo:      r.AttemptNo,
+			WorkerID:       r.WorkerID,
+			LeaseUntil:     r.LeaseUntil,
+			Verdict:        r.FinalVerdict,
 			FinalVerdict:   r.FinalVerdict,
 			RetryCount:     r.RetryCount,
 			ActiveAttempt:  attStr,
 			AttemptStatus:  r.AttemptStatus,
 			InfraErrorCode: r.InfraErrorCode,
-			UpdatedAt:      r.UpdatedAt,
+			AcceptedAt:     r.AcceptedAt.UTC(),
+			UpdatedAt:      r.UpdatedAt.UTC(),
 		})
 	}
 	return out, total, nil
 }
 
-func (r *Repository) RecoverFailedSubmission(ctx context.Context, tx *sqlx.Tx, submissionID uint64, dbNow time.Time) (uint64, bool, error) {
+func (r *Repository) RecoverFailedSubmission(ctx context.Context, tx *sqlx.Tx, submissionID uint64, dbNow time.Time) (uint64, uint32, bool, error) {
 	// 锁序：先查上下文（考试锁）与守卫，再锁 submission（对应 §4.8.1）
 	var guardMax int
 	if err := tx.GetContext(ctx, &guardMax, `SELECT max_pending FROM system_guard WHERE id = 1 FOR UPDATE`); err != nil {
-		return 0, false, err
+		return 0, 0, false, err
 	}
 	const q = `
 		SELECT s.id, s.status, s.active_attempt_id, s.context_type, e.state AS exam_state
@@ -449,45 +472,46 @@ func (r *Repository) RecoverFailedSubmission(ctx context.Context, tx *sqlx.Tx, s
 	}
 	if err := tx.GetContext(ctx, &row, q, submissionID); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			return 0, false, protocol.ErrNotFound
+			return 0, 0, false, protocol.ErrNotFound
 		}
-		return 0, false, err
+		return 0, 0, false, err
 	}
 	// 已发布成绩（CLOSED）的考试拒绝人工恢复（§6.1）
 	if row.ExamState != nil && *row.ExamState == protocol.ExamClosed {
-		return 0, false, fmt.Errorf("%w: cannot recover submission after exam closed", protocol.ErrConflict)
+		return 0, 0, false, fmt.Errorf("%w: cannot recover submission after exam closed", protocol.ErrConflict)
+	}
+	var maxNo uint32
+	if err := tx.GetContext(ctx, &maxNo, `SELECT COALESCE(MAX(attempt_no), 0) FROM judge_attempt WHERE submission_id = ?`, submissionID); err != nil {
+		return 0, 0, false, err
 	}
 	// 幂等语义：若已被恢复为非 FAILED 状态，返回当前 active_attempt_id，不再创建新尝试（§4.8.3）
 	if row.Status != protocol.SubmissionFailed {
 		if row.ActiveAttemptID != nil {
-			return *row.ActiveAttemptID, true, nil
+			return *row.ActiveAttemptID, maxNo, true, nil
 		}
-		return 0, true, nil
+		return 0, maxNo, true, nil
 	}
-	var maxNo uint32
-	if err := tx.GetContext(ctx, &maxNo, `SELECT COALESCE(MAX(attempt_no), 0) FROM judge_attempt WHERE submission_id = ?`, submissionID); err != nil {
-		return 0, false, err
-	}
+	nextNo := maxNo + 1
 	res, err := tx.ExecContext(ctx, `
 		INSERT INTO judge_attempt (submission_id, attempt_no, status, created_at, last_dispatch_at)
-		VALUES (?, ?, 'CREATED', ?, ?)`, submissionID, maxNo+1, dbNow, dbNow)
+		VALUES (?, ?, 'CREATED', ?, ?)`, submissionID, nextNo, dbNow, dbNow)
 	if err != nil {
-		return 0, false, err
+		return 0, 0, false, err
 	}
 	attID, err := res.LastInsertId()
 	if err != nil {
-		return 0, false, err
+		return 0, 0, false, err
 	}
 	newID := uint64(attID)
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE submission SET status = 'QUEUED', final_verdict = NULL, retry_count = 0, retry_at = NULL, finished_at = NULL, active_attempt_id = ?, updated_at = ?
 		WHERE id = ?`, newID, dbNow, submissionID); err != nil {
-		return 0, false, err
+		return 0, 0, false, err
 	}
 	if _, err := tx.ExecContext(ctx, `
 		INSERT INTO outbox_event (judge_attempt_id, event_type, schema_version, status, publish_attempts, next_publish_at, created_at)
 		VALUES (?, 'JUDGE_REQUESTED', 1, 'PENDING', 0, ?, ?)`, newID, dbNow, dbNow); err != nil {
-		return 0, false, err
+		return 0, 0, false, err
 	}
-	return newID, false, nil
+	return newID, nextNo, false, nil
 }

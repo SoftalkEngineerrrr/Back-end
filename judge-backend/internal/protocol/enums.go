@@ -165,9 +165,27 @@ const (
 	ArtifactExpected ArtifactKind = "expected"
 )
 
-// Language 定义受支持的编程语言（P0 仅支持 CPP17，对应 §1.3、§5.3.11）。
+// Language 定义受支持的编程语言（与前端 LANGUAGE_OPTIONS 保持一致，考试可按 allowed_languages 限制子集）。
 type Language string
 
 const (
-	LangCPP17 Language = "CPP17"
+	LangCPP17  Language = "CPP17"
+	LangC11    Language = "C11"
+	LangPY3    Language = "PY3"
+	LangJAVA17 Language = "JAVA17"
 )
+
+// IsSupportedLanguage 判断语言是否在系统支持集合中。
+func IsSupportedLanguage(lang Language) bool {
+	switch lang {
+	case LangCPP17, LangC11, LangPY3, LangJAVA17:
+		return true
+	default:
+		return false
+	}
+}
+
+// AllLanguages 返回系统默认支持的全部语言列表。
+func AllLanguages() []Language {
+	return []Language{LangCPP17, LangC11, LangPY3, LangJAVA17}
+}

@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/jmoiron/sqlx"
@@ -24,21 +26,223 @@ func NewRepository(db *sqlx.DB) *Repository {
 }
 
 func (r *Repository) ListPublic(ctx context.Context, filter problem.ProblemFilter) ([]problem.Problem, int64, error) {
-	const countQ = `SELECT COUNT(*) FROM problem WHERE visibility = 'PUBLIC' AND status = 'ACTIVE' AND current_version_id IS NOT NULL`
+	where := "WHERE p.visibility = 'PUBLIC' AND p.status = 'ACTIVE' AND p.current_version_id IS NOT NULL"
+	args := make([]any, 0, 4)
+	if kw := strings.TrimSpace(filter.Keyword); kw != "" {
+		where += " AND p.title LIKE ?"
+		args = append(args, "%"+kw+"%")
+	}
+	if filter.Difficulty != nil && *filter.Difficulty != "" {
+		where += " AND pv.difficulty = ?"
+		args = append(args, *filter.Difficulty)
+	}
+	countQ := `SELECT COUNT(*) FROM problem p JOIN problem_version pv ON pv.id = p.current_version_id ` + where
 	var total int64
-	if err := r.db.GetContext(ctx, &total, countQ); err != nil {
+	if err := r.db.GetContext(ctx, &total, countQ, args...); err != nil {
 		return nil, 0, err
 	}
 	offset := (filter.Page - 1) * filter.Size
-	const listQ = `SELECT id, title, owner_id, visibility, status, current_version_id, created_at
-		FROM problem
-		WHERE visibility = 'PUBLIC' AND status = 'ACTIVE' AND current_version_id IS NOT NULL
-		ORDER BY id DESC LIMIT ? OFFSET ?`
+	listQ := `SELECT p.id, p.title, p.owner_id, p.visibility, p.status, p.current_version_id, p.created_at
+		FROM problem p
+		JOIN problem_version pv ON pv.id = p.current_version_id ` + where + `
+		ORDER BY p.id ASC LIMIT ? OFFSET ?`
+	listArgs := append(append([]any{}, args...), filter.Size, offset)
 	var items []problem.Problem
-	if err := r.db.SelectContext(ctx, &items, listQ, filter.Size, offset); err != nil {
+	if err := r.db.SelectContext(ctx, &items, listQ, listArgs...); err != nil {
 		return nil, 0, err
 	}
 	return items, total, nil
+}
+
+func (r *Repository) ListPublicSummaries(ctx context.Context, filter problem.ProblemFilter) ([]problem.ProblemSummaryDTO, int64, error) {
+	where := "WHERE p.visibility = 'PUBLIC' AND p.status = 'ACTIVE' AND p.current_version_id IS NOT NULL"
+	args := make([]any, 0, 4)
+	if kw := strings.TrimSpace(filter.Keyword); kw != "" {
+		where += " AND p.title LIKE ?"
+		args = append(args, "%"+kw+"%")
+	}
+	if filter.Difficulty != nil && *filter.Difficulty != "" {
+		where += " AND pv.difficulty = ?"
+		args = append(args, *filter.Difficulty)
+	}
+	countQ := `SELECT COUNT(*) FROM problem p JOIN problem_version pv ON pv.id = p.current_version_id ` + where
+	var total int64
+	if err := r.db.GetContext(ctx, &total, countQ, args...); err != nil {
+		return nil, 0, err
+	}
+	offset := (filter.Page - 1) * filter.Size
+	listQ := `
+		SELECT
+			p.id, p.title, p.visibility, p.status,
+			pv.difficulty, pv.version_no AS current_version_no,
+			u.display_name AS owner_name,
+			COALESCE(pv.ready_at, pv.created_at, p.created_at) AS updated_at
+		FROM problem p
+		JOIN problem_version pv ON pv.id = p.current_version_id
+		JOIN app_user u ON u.id = p.owner_id ` + where + `
+		ORDER BY p.id ASC LIMIT ? OFFSET ?`
+	listArgs := append(append([]any{}, args...), filter.Size, offset)
+	var rows []struct {
+		ID               uint64                     `db:"id"`
+		Title            string                     `db:"title"`
+		Visibility       protocol.ProblemVisibility `db:"visibility"`
+		Status           protocol.ProblemStatus     `db:"status"`
+		Difficulty       protocol.Difficulty        `db:"difficulty"`
+		CurrentVersionNo uint32                     `db:"current_version_no"`
+		OwnerName        string                     `db:"owner_name"`
+		UpdatedAt        time.Time                  `db:"updated_at"`
+	}
+	if err := r.db.SelectContext(ctx, &rows, listQ, listArgs...); err != nil {
+		return nil, 0, err
+	}
+	out := make([]problem.ProblemSummaryDTO, 0, len(rows))
+	for _, row := range rows {
+		verNo := row.CurrentVersionNo
+		out = append(out, problem.ProblemSummaryDTO{
+			ID:               strconv.FormatUint(row.ID, 10),
+			Title:            row.Title,
+			Visibility:       row.Visibility,
+			Status:           row.Status,
+			Difficulty:       row.Difficulty,
+			CurrentVersionNo: &verNo,
+			OwnerName:        row.OwnerName,
+			UpdatedAt:        row.UpdatedAt.UTC(),
+		})
+	}
+	return out, total, nil
+}
+
+func (r *Repository) ListTeacherSummaries(ctx context.Context, ownerID uint64, isAdmin bool, filter problem.ProblemFilter) ([]problem.ProblemSummaryDTO, int64, error) {
+	where := "WHERE 1=1"
+	args := make([]any, 0, 4)
+	if !isAdmin {
+		where += " AND p.owner_id = ?"
+		args = append(args, ownerID)
+	}
+	if kw := strings.TrimSpace(filter.Keyword); kw != "" {
+		where += " AND p.title LIKE ?"
+		args = append(args, "%"+kw+"%")
+	}
+	countQ := `SELECT COUNT(*) FROM problem p ` + where
+	var total int64
+	if err := r.db.GetContext(ctx, &total, countQ, args...); err != nil {
+		return nil, 0, err
+	}
+	offset := (filter.Page - 1) * filter.Size
+	listQ := `
+		SELECT
+			p.id, p.title, p.visibility, p.status,
+			COALESCE(lv.difficulty, cv.difficulty, 'MEDIUM') AS difficulty,
+			cv.version_no AS current_version_no,
+			u.display_name AS owner_name,
+			COALESCE(lv.ready_at, lv.created_at, p.created_at) AS updated_at,
+			lv.id AS latest_version_id
+		FROM problem p
+		JOIN app_user u ON u.id = p.owner_id
+		LEFT JOIN problem_version cv ON cv.id = p.current_version_id
+		LEFT JOIN problem_version lv ON lv.id = (
+			SELECT v2.id FROM problem_version v2 WHERE v2.problem_id = p.id ORDER BY v2.version_no DESC LIMIT 1
+		) ` + where + `
+		ORDER BY p.id DESC LIMIT ? OFFSET ?`
+	listArgs := append(append([]any{}, args...), filter.Size, offset)
+	var rows []struct {
+		ID               uint64                     `db:"id"`
+		Title            string                     `db:"title"`
+		Visibility       protocol.ProblemVisibility `db:"visibility"`
+		Status           protocol.ProblemStatus     `db:"status"`
+		Difficulty       protocol.Difficulty        `db:"difficulty"`
+		CurrentVersionNo *uint32                    `db:"current_version_no"`
+		OwnerName        string                     `db:"owner_name"`
+		UpdatedAt        time.Time                  `db:"updated_at"`
+		LatestVersionID  *uint64                    `db:"latest_version_id"`
+	}
+	if err := r.db.SelectContext(ctx, &rows, listQ, listArgs...); err != nil {
+		return nil, 0, err
+	}
+	out := make([]problem.ProblemSummaryDTO, 0, len(rows))
+	for _, row := range rows {
+		var latestStr *string
+		if row.LatestVersionID != nil {
+			s := strconv.FormatUint(*row.LatestVersionID, 10)
+			latestStr = &s
+		}
+		out = append(out, problem.ProblemSummaryDTO{
+			ID:               strconv.FormatUint(row.ID, 10),
+			Title:            row.Title,
+			Visibility:       row.Visibility,
+			Status:           row.Status,
+			Difficulty:       row.Difficulty,
+			CurrentVersionNo: row.CurrentVersionNo,
+			OwnerName:        row.OwnerName,
+			UpdatedAt:        row.UpdatedAt.UTC(),
+			LatestVersionID:  latestStr,
+		})
+	}
+	return out, total, nil
+}
+
+func (r *Repository) ListReadyVersions(ctx context.Context, ownerID uint64, isAdmin bool) ([]problem.ReadyVersionOptionDTO, error) {
+	where := "WHERE v.status = 'READY' AND p.status = 'ACTIVE'"
+	args := make([]any, 0, 1)
+	if !isAdmin {
+		where += " AND (p.owner_id = ? OR p.visibility = 'PUBLIC')"
+		args = append(args, ownerID)
+	}
+	q := `
+		SELECT v.id AS version_id, p.id AS problem_id, p.title, v.version_no, v.difficulty
+		FROM problem_version v
+		JOIN problem p ON p.id = v.problem_id ` + where + `
+		ORDER BY p.id ASC, v.version_no DESC`
+	var rows []struct {
+		VersionID  uint64              `db:"version_id"`
+		ProblemID  uint64              `db:"problem_id"`
+		Title      string              `db:"title"`
+		VersionNo  uint32              `db:"version_no"`
+		Difficulty protocol.Difficulty `db:"difficulty"`
+	}
+	if err := r.db.SelectContext(ctx, &rows, q, args...); err != nil {
+		return nil, err
+	}
+	out := make([]problem.ReadyVersionOptionDTO, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, problem.ReadyVersionOptionDTO{
+			VersionID:  strconv.FormatUint(row.VersionID, 10),
+			ProblemID:  strconv.FormatUint(row.ProblemID, 10),
+			Title:      row.Title,
+			VersionNo:  row.VersionNo,
+			Difficulty: row.Difficulty,
+		})
+	}
+	return out, nil
+}
+
+func (r *Repository) FindOwnerDisplayName(ctx context.Context, ownerID uint64) (string, error) {
+	var name string
+	if err := r.db.GetContext(ctx, &name, `SELECT display_name FROM app_user WHERE id = ? LIMIT 1`, ownerID); err != nil {
+		return "课程组", nil
+	}
+	return name, nil
+}
+
+func (r *Repository) FindValidationNote(ctx context.Context, submissionID uint64) (*string, error) {
+	var row struct {
+		Status       protocol.SubmissionStatus `db:"status"`
+		FinalVerdict *protocol.Verdict         `db:"final_verdict"`
+	}
+	if err := r.db.GetContext(ctx, &row, `SELECT status, final_verdict FROM submission WHERE id = ? LIMIT 1`, submissionID); err != nil {
+		return nil, nil
+	}
+	var note string
+	if row.FinalVerdict != nil {
+		if *row.FinalVerdict == protocol.VerdictAC {
+			note = fmt.Sprintf("参考程序校验通过（提交 #%d：AC）", submissionID)
+		} else {
+			note = fmt.Sprintf("参考程序校验未通过（提交 #%d：%s），版本已退回草稿", submissionID, *row.FinalVerdict)
+		}
+	} else {
+		note = fmt.Sprintf("校验任务 #%d 状态：%s", submissionID, row.Status)
+	}
+	return &note, nil
 }
 
 func (r *Repository) FindProblemByID(ctx context.Context, problemID uint64) (*problem.Problem, error) {
@@ -90,6 +294,25 @@ func (r *Repository) CreateProblemWithDraft(ctx context.Context, tx *sqlx.Tx, p 
 	return uint64(pid), uint64(vid), nil
 }
 
+func (r *Repository) FindLatestVersionByProblemID(ctx context.Context, ext sqlx.QueryerContext, problemID uint64) (*problem.ProblemVersion, error) {
+	const q = `
+		SELECT id, problem_id, version_no, statement_md, difficulty, status, revision, checker_type,
+			time_limit_ms, wall_limit_ms, memory_limit_kb, output_limit_bytes, content_hash,
+			validation_submission_id, created_at, ready_at
+		FROM problem_version
+		WHERE problem_id = ?
+		ORDER BY version_no DESC
+		LIMIT 1`
+	var v problem.ProblemVersion
+	if err := sqlx.GetContext(ctx, ext, &v, q, problemID); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, protocol.ErrNotFound
+		}
+		return nil, err
+	}
+	return &v, nil
+}
+
 func (r *Repository) CreateDraftVersionFrom(ctx context.Context, tx *sqlx.Tx, problemID uint64, src *problem.ProblemVersion) (*problem.ProblemVersion, error) {
 	var maxNo uint32
 	if err := tx.GetContext(ctx, &maxNo, `SELECT COALESCE(MAX(version_no), 0) FROM problem_version WHERE problem_id = ?`, problemID); err != nil {
@@ -106,6 +329,13 @@ func (r *Repository) CreateDraftVersionFrom(ctx context.Context, tx *sqlx.Tx, pr
 	}
 	vid, err := res.LastInsertId()
 	if err != nil {
+		return nil, err
+	}
+	// 复制源版本的测试点元数据（复用不可变内容寻址制品对象，BR-04）
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO test_case (problem_version_id, ordinal, is_sample, input_key, expected_key, input_hash, expected_hash, input_bytes, expected_bytes)
+		SELECT ?, ordinal, is_sample, input_key, expected_key, input_hash, expected_hash, input_bytes, expected_bytes
+		FROM test_case WHERE problem_version_id = ? ORDER BY ordinal ASC`, vid, src.ID); err != nil {
 		return nil, err
 	}
 	created := *src
@@ -260,6 +490,19 @@ func (r *Repository) SetCurrentVersion(ctx context.Context, tx *sqlx.Tx, problem
 	return err
 }
 
+func (r *Repository) FindTestCaseByOrdinal(ctx context.Context, ext sqlx.QueryerContext, versionID uint64, ordinal uint16) (*problem.TestCase, error) {
+	const q = `SELECT id, problem_version_id, ordinal, is_sample, input_key, expected_key, input_hash, expected_hash, input_bytes, expected_bytes
+		FROM test_case WHERE problem_version_id = ? AND ordinal = ? LIMIT 1`
+	var tc problem.TestCase
+	if err := sqlx.GetContext(ctx, ext, &tc, q, versionID, ordinal); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, protocol.ErrNotFound
+		}
+		return nil, err
+	}
+	return &tc, nil
+}
+
 func (r *Repository) UpsertTestCase(ctx context.Context, tx *sqlx.Tx, tc *problem.TestCase) (uint64, error) {
 	const q = `
 		INSERT INTO test_case (problem_version_id, ordinal, is_sample, input_key, expected_key, input_hash, expected_hash, input_bytes, expected_bytes)
@@ -277,7 +520,11 @@ func (r *Repository) UpsertTestCase(ctx context.Context, tx *sqlx.Tx, tc *proble
 		return 0, err
 	}
 	id, err := res.LastInsertId()
-	if err != nil {
+	if err != nil || id == 0 {
+		existing, findErr := r.FindTestCaseByOrdinal(ctx, tx, tc.ProblemVersionID, tc.Ordinal)
+		if findErr == nil {
+			return existing.ID, nil
+		}
 		return 0, err
 	}
 	return uint64(id), nil

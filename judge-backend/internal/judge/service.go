@@ -331,18 +331,19 @@ func (s *RecoveryService) AdminListTasks(ctx context.Context, filter TaskFilter)
 }
 
 // AdminRecoverSubmission 管理员人工恢复 FAILED 提交（需原因、幂等语义、已 CLOSED 考试拒绝并写审计，对应 §4.8.3、§6.1）。
-func (s *RecoveryService) AdminRecoverSubmission(ctx context.Context, admin *identity.AuthPrincipal, submissionID uint64, reason string) (uint64, bool, error) {
+func (s *RecoveryService) AdminRecoverSubmission(ctx context.Context, admin *identity.AuthPrincipal, submissionID uint64, reason string) (uint64, uint32, bool, error) {
 	if strings.TrimSpace(reason) == "" {
-		return 0, false, fmt.Errorf("%w: recovery reason is required", protocol.ErrValidation)
+		return 0, 0, false, fmt.Errorf("%w: recovery reason is required", protocol.ErrValidation)
 	}
 	var newAttemptID uint64
+	var attemptNo uint32
 	var alreadyRecovered bool
 	err := mysql.WithTx(ctx, s.db, func(tx *sqlx.Tx) error {
 		dbNow, err := mysql.NowUTC(ctx, tx)
 		if err != nil {
 			return err
 		}
-		newAttemptID, alreadyRecovered, err = s.repo.RecoverFailedSubmission(ctx, tx, submissionID, dbNow)
+		newAttemptID, attemptNo, alreadyRecovered, err = s.repo.RecoverFailedSubmission(ctx, tx, submissionID, dbNow)
 		if err != nil {
 			return err
 		}
@@ -354,9 +355,9 @@ func (s *RecoveryService) AdminRecoverSubmission(ctx context.Context, admin *ide
 			Action:      "SUBMISSION_RECOVERED",
 			TargetType:  "submission",
 			TargetID:    submissionID,
-			Detail:      map[string]any{"reason": reason, "newAttemptId": newAttemptID},
+			Detail:      map[string]any{"reason": reason, "newAttemptId": newAttemptID, "attemptNo": attemptNo},
 			RequestID:   logging.RequestIDFromContext(ctx),
 		})
 	})
-	return newAttemptID, alreadyRecovered, err
+	return newAttemptID, attemptNo, alreadyRecovered, err
 }

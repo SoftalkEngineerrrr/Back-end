@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"strconv"
 	"time"
@@ -12,6 +13,8 @@ import (
 	"github.com/jmoiron/sqlx"
 
 	"github.com/SoftalkEngineerrrr/Back-end/internal/identity"
+	"github.com/SoftalkEngineerrrr/Back-end/internal/platform/artifact"
+	"github.com/SoftalkEngineerrrr/Back-end/internal/platform/logging"
 	"github.com/SoftalkEngineerrrr/Back-end/internal/platform/mysql"
 	"github.com/SoftalkEngineerrrr/Back-end/internal/platform/rabbitmq"
 	"github.com/SoftalkEngineerrrr/Back-end/internal/protocol"
@@ -43,6 +46,7 @@ func (s *SubmissionService) Submit(ctx context.Context, userID uint64, cmd Submi
 		return nil, fmt.Errorf("%w: Idempotency-Key must be a valid UUID", protocol.ErrValidation)
 	}
 	reqHash := ComputeRequestHash(cmd)
+	reqID := logging.RequestIDFromContext(ctx)
 
 	// 1. 事务前幂等快速检查（对应 A01）
 	if existing, err := s.repo.FindByUserAndKey(ctx, s.db, userID, idempotencyKey); err == nil {
@@ -52,8 +56,9 @@ func (s *SubmissionService) Submit(ctx context.Context, userID uint64, cmd Submi
 		return &SubmitResult{
 			SubmissionID: strconv.FormatUint(existing.ID, 10),
 			Status:       existing.Status,
-			AcceptedAt:   existing.AcceptedAt,
+			AcceptedAt:   existing.AcceptedAt.UTC(),
 			PollAfterMS:  2000,
+			RequestID:    reqID,
 		}, nil
 	} else if !errors.Is(err, protocol.ErrNotFound) {
 		return nil, err
@@ -91,6 +96,7 @@ func (s *SubmissionService) Submit(ctx context.Context, userID uint64, cmd Submi
 			IsExamContext:      cmd.ExamID != nil,
 			IsExamMember:       resolved.IsExamMember,
 			ExamWindowOpen:     resolved.ExamWindowOpen,
+			AllowedLanguages:   resolved.AllowedLanguages,
 			UserPendingCount:   userPending,
 			GlobalPendingCount: globalPending,
 			MaxGlobalPending:   maxGlobal,
@@ -100,7 +106,6 @@ func (s *SubmissionService) Submit(ctx context.Context, userID uint64, cmd Submi
 			return err
 		}
 
-		// 若考试尚无 exam_record，在资格通过后同事务自动补建（对应 §4.8.1）
 		var examRecordID *uint64
 		if resolved.ContextType == protocol.ContextExam {
 			recID, err := s.resolver.EnsureExamRecord(ctx, tx, *resolved.ExamID, userID, dbNow)
@@ -139,8 +144,9 @@ func (s *SubmissionService) Submit(ctx context.Context, userID uint64, cmd Submi
 	return &SubmitResult{
 		SubmissionID: strconv.FormatUint(created.ID, 10),
 		Status:       created.Status,
-		AcceptedAt:   created.AcceptedAt,
+		AcceptedAt:   created.AcceptedAt.UTC(),
 		PollAfterMS:  2000,
+		RequestID:    reqID,
 	}, nil
 }
 
@@ -189,12 +195,13 @@ func (s *SubmissionService) EnqueueValidation(
 
 // AuthorizedQueryService 处理带对象级权限与反馈策略过滤的提交查询（对应 UC-05、R04、S04、BR-07、BR-08、BR-12）。
 type AuthorizedQueryService struct {
-	repo SubmissionRepository
+	repo      SubmissionRepository
+	artifacts artifact.Store
 }
 
 // NewAuthorizedQueryService 构造授权查询服务。
-func NewAuthorizedQueryService(repo SubmissionRepository) *AuthorizedQueryService {
-	return &AuthorizedQueryService{repo: repo}
+func NewAuthorizedQueryService(repo SubmissionRepository, artifacts artifact.Store) *AuthorizedQueryService {
+	return &AuthorizedQueryService{repo: repo, artifacts: artifacts}
 }
 
 // QuerySubmission 校验对象级权限并按练习/考试反馈策略剔除隐藏测试数据（对应 S04、BR-07、BR-08、BR-12）。
@@ -210,51 +217,126 @@ func (s *AuthorizedQueryService) QuerySubmission(ctx context.Context, principal 
 		return nil, protocol.ErrNotFound // 他人无权访问统一返回 404，避免探测（UC-05、S04）
 	}
 
-	view := &SubmissionView{
-		ID:                 strconv.FormatUint(rec.ID, 10),
-		UserID:             strconv.FormatUint(rec.UserID, 10),
-		ContextType:        rec.ContextType,
-		ProblemVersionID:   strconv.FormatUint(rec.ProblemVersionID, 10),
-		Language:           rec.Language,
-		EnvironmentDigest:  rec.EnvironmentDigest,
-		VersionContentHash: rec.VersionContentHash,
-		Status:             rec.Status,
-		Phase:              rec.ActivePhase,
-		FinalVerdict:       rec.FinalVerdict,
-		AcceptedAt:         rec.AcceptedAt,
-		FinishedAt:         rec.FinishedAt,
-		UpdatedAt:          rec.UpdatedAt,
+	var examIDStr *string
+	if rec.ExamID != nil {
+		str := strconv.FormatUint(*rec.ExamID, 10)
+		examIDStr = &str
 	}
 
-	// BR-11/BR-07: 本人或所属教师可看源码，管理员仅看审计字段或非越权字段
+	pollAfter := 0
+	if rec.Status == protocol.SubmissionQueued || rec.Status == protocol.SubmissionRunning || rec.Status == protocol.SubmissionRetryWait {
+		pollAfter = 2000
+	}
+
+	attempts := rec.Attempts
+	if attempts == nil {
+		attempts = []AttemptView{}
+	}
+
+	view := &SubmissionView{
+		ID:                 strconv.FormatUint(rec.ID, 10),
+		ProblemID:          strconv.FormatUint(rec.ProblemID, 10),
+		ProblemTitle:       rec.ProblemTitle,
+		ExamID:             examIDStr,
+		ExamTitle:          rec.ExamTitle,
+		ContextType:        rec.ContextType,
+		Language:           rec.Language,
+		Status:             rec.Status,
+		Phase:              rec.ActivePhase,
+		Verdict:            rec.FinalVerdict,
+		AcceptedAt:         rec.AcceptedAt.UTC(),
+		UpdatedAt:          rec.UpdatedAt.UTC(),
+		FinishedAt:         rec.FinishedAt,
+		RetryAt:            rec.RetryAt,
+		RetryCount:         rec.RetryCount,
+		VersionNo:          rec.VersionNo,
+		VersionContentHash: rec.VersionContentHash,
+		EnvironmentDigest:  rec.EnvironmentDigest,
+		Limits:             rec.Limits,
+		TotalCaseCount:     rec.TotalCaseCount,
+		Cases:              []CaseResultView{},
+		Attempts:           attempts,
+		PollAfterMS:        pollAfter,
+	}
+
+	// BR-11/BR-07: 本人或所属教师可看源码，管理员仅看审计与运维字段
 	if isOwner || isExamTeacher {
 		view.SourceCode = rec.SourceCode
 		view.CompileLog = rec.CompileLog
 	}
 
 	// BR-08 / BR-12: 考试中学生仅见阶段与最终判定，不返回逐点细节与隐藏测试点数量
-	if rec.ContextType == protocol.ContextExam && isOwner && !isExamTeacher {
+	if rec.ContextType == protocol.ContextExam && isOwner && !isExamTeacher && !isAdmin {
+		note := "考试模式遵循 VERDICT_ONLY 反馈策略：仅展示执行阶段与最终判定，不公开测试点数量与逐点细节（BR-12）。"
+		view.PolicyNote = &note
+		view.TotalCaseCount = 0
+		view.Cases = []CaseResultView{}
 		return view, nil
 	}
 
-	// 练习提交仅保留公开样例，严格过滤隐藏测试点的 SampleOutputPreview（BR-08）
+	// 练习提交仅在公开样例暴露输入输出差异，严格屏蔽隐藏测试点期望与实际输出（BR-08）
 	filtered := make([]CaseResultView, 0, len(rec.Cases))
 	for _, c := range rec.Cases {
-		if !c.IsSample {
-			c.SampleOutputPreview = nil
-		}
-		if rec.ContextType == protocol.ContextPractice && !c.IsSample && !isExamTeacher {
-			// 练习模式不返回隐藏测试点输出预览，仅保留脱敏判定
-			c.SampleOutputPreview = nil
+		if c.IsSample {
+			exp := s.readExpectedPreview(ctx, c.ExpectedKey, 4096)
+			c.ExpectedOutput = exp
+			if c.ActualOutput != nil && len(*c.ActualOutput) >= 4096 {
+				c.Truncated = true
+			}
+		} else {
+			c.ExpectedOutput = nil
+			c.ActualOutput = nil
+			c.Truncated = false
 		}
 		filtered = append(filtered, c)
 	}
-	view.CaseResults = filtered
+	view.Cases = filtered
+	if rec.FinalVerdict != nil {
+		reason := buildVerdictReason(*rec.FinalVerdict, filtered)
+		if reason != "" {
+			view.VerdictReason = &reason
+		}
+	}
 	return view, nil
 }
 
+func (s *AuthorizedQueryService) readExpectedPreview(ctx context.Context, key string, maxBytes int64) *string {
+	if s.artifacts == nil || key == "" {
+		return nil
+	}
+	rc, err := s.artifacts.Open(ctx, key)
+	if err != nil {
+		return nil
+	}
+	defer rc.Close()
+	b, err := io.ReadAll(io.LimitReader(rc, maxBytes))
+	if err != nil {
+		return nil
+	}
+	str := string(b)
+	return &str
+}
+
+func buildVerdictReason(verdict protocol.Verdict, cases []CaseResultView) string {
+	switch verdict {
+	case protocol.VerdictAC:
+		return fmt.Sprintf("全部 %d 个测试点通过", len(cases))
+	case protocol.VerdictCE:
+		return "代码编译失败，请查看编译日志"
+	case protocol.VerdictSystemError:
+		return "评测基础设施故障（不计入学生错误），可联系管理员人工恢复"
+	default:
+		for _, c := range cases {
+			if c.Verdict != protocol.VerdictAC {
+				return fmt.Sprintf("在第 #%d 个测试点出现 %s", c.Ordinal, c.Verdict)
+			}
+		}
+		return string(verdict)
+	}
+}
+
 // ListSubmissions 查询当前用户的提交历史或教师所属考试提交列表（对应 §6.1 GET /submissions）。
-func (s *AuthorizedQueryService) ListSubmissions(ctx context.Context, principal *identity.AuthPrincipal, filter ListFilter) ([]SubmissionView, int64, error) {
+func (s *AuthorizedQueryService) ListSubmissions(ctx context.Context, principal *identity.AuthPrincipal, filter ListFilter) ([]SubmissionListItemDTO, int64, error) {
 	filter.ViewerUserID = principal.UserID
 	filter.ViewerRole = principal.Role
 	if filter.Page <= 0 {
@@ -263,28 +345,7 @@ func (s *AuthorizedQueryService) ListSubmissions(ctx context.Context, principal 
 	if filter.Size <= 0 || filter.Size > 100 {
 		filter.Size = 20
 	}
-	rows, total, err := s.repo.ListViews(ctx, filter)
-	if err != nil {
-		return nil, 0, err
-	}
-	out := make([]SubmissionView, 0, len(rows))
-	for _, rec := range rows {
-		out = append(out, SubmissionView{
-			ID:                 strconv.FormatUint(rec.ID, 10),
-			UserID:             strconv.FormatUint(rec.UserID, 10),
-			ContextType:        rec.ContextType,
-			ProblemVersionID:   strconv.FormatUint(rec.ProblemVersionID, 10),
-			Language:           rec.Language,
-			EnvironmentDigest:  rec.EnvironmentDigest,
-			VersionContentHash: rec.VersionContentHash,
-			Status:             rec.Status,
-			FinalVerdict:       rec.FinalVerdict,
-			AcceptedAt:         rec.AcceptedAt,
-			FinishedAt:         rec.FinishedAt,
-			UpdatedAt:          rec.UpdatedAt,
-		})
-	}
-	return out, total, nil
+	return s.repo.ListViews(ctx, filter)
 }
 
 // OutboxPublisher 作为受监督的后台循环运行，将 outbox_event 投递到 RabbitMQ（对应 S01、§4.2、§4.8.2）。

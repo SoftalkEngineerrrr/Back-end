@@ -2,8 +2,11 @@ package problem
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/jmoiron/sqlx"
@@ -35,18 +38,40 @@ func NewProblemService(db *sqlx.DB, repo ProblemRepository, artifacts artifact.S
 	}
 }
 
+func normalizePage(page, size int) (int, int) {
+	if page <= 0 {
+		page = 1
+	}
+	if size <= 0 || size > 100 {
+		size = 20 // 分页默认 20、最大 100（§6.1）
+	}
+	return page, size
+}
+
 // ListPublic 返回当前已公开且激活的练习题列表（对应 UC-03、BR-07）。
 func (s *ProblemService) ListPublic(ctx context.Context, filter ProblemFilter) ([]Problem, int64, error) {
-	if filter.Page <= 0 {
-		filter.Page = 1
-	}
-	if filter.Size <= 0 || filter.Size > 100 {
-		filter.Size = 20 // 分页默认 20、最大 100（§6.1）
-	}
+	filter.Page, filter.Size = normalizePage(filter.Page, filter.Size)
 	return s.repo.ListPublic(ctx, filter)
 }
 
-// PublicProblemDetail 为学生可见的题目详情，严格剔除隐藏测试点内容与路径（对应 BR-08、§6.1）。
+// ListPublicSummaries 返回对齐前端 ProblemSummary 的公开题库分页列表（支持关键词、难度筛选）。
+func (s *ProblemService) ListPublicSummaries(ctx context.Context, filter ProblemFilter) ([]ProblemSummaryDTO, int64, error) {
+	filter.Page, filter.Size = normalizePage(filter.Page, filter.Size)
+	return s.repo.ListPublicSummaries(ctx, filter)
+}
+
+// ListTeacherProblems 返回教师本人创建的题目列表（管理员可查看全部，对应 GET /teacher/problems）。
+func (s *ProblemService) ListTeacherProblems(ctx context.Context, actor *identity.AuthPrincipal, filter ProblemFilter) ([]ProblemSummaryDTO, int64, error) {
+	filter.Page, filter.Size = normalizePage(filter.Page, filter.Size)
+	return s.repo.ListTeacherSummaries(ctx, actor.UserID, actor.Role == protocol.RoleAdmin, filter)
+}
+
+// ListReadyVersions 返回组卷可选的 READY 题目版本列表（对应 GET /teacher/ready-versions）。
+func (s *ProblemService) ListReadyVersions(ctx context.Context, actor *identity.AuthPrincipal) ([]ReadyVersionOptionDTO, error) {
+	return s.repo.ListReadyVersions(ctx, actor.UserID, actor.Role == protocol.RoleAdmin)
+}
+
+// PublicProblemDetail 为学生可见的题目详情原始结构（保留供内部/测试使用）。
 type PublicProblemDetail struct {
 	Problem        *Problem
 	CurrentVersion *ProblemVersion
@@ -59,8 +84,8 @@ func (s *ProblemService) GetPublic(ctx context.Context, principal *identity.Auth
 	if err != nil {
 		return nil, protocol.ErrNotFound
 	}
-	isOwnerTeacher := principal != nil && principal.Role == protocol.RoleTeacher && p.OwnerID == principal.UserID
-	if !isOwnerTeacher && (p.Visibility != protocol.VisibilityPublic || p.Status != protocol.ProblemActive || p.CurrentVersionID == nil) {
+	isOwnerOrAdmin := principal != nil && (principal.Role == protocol.RoleAdmin || (principal.Role == protocol.RoleTeacher && p.OwnerID == principal.UserID))
+	if !isOwnerOrAdmin && (p.Visibility != protocol.VisibilityPublic || p.Status != protocol.ProblemActive || p.CurrentVersionID == nil) {
 		return nil, protocol.ErrNotFound // 统一 404 避免探测（UC-03、S04）
 	}
 	if p.CurrentVersionID == nil {
@@ -87,12 +112,154 @@ func (s *ProblemService) GetPublic(ctx context.Context, principal *identity.Auth
 	}, nil
 }
 
+// GetPublicDetail 返回对齐前端 ProblemDetail 的公开题面与公开样例原文（隐藏测试点绝不读取或暴露，BR-08）。
+func (s *ProblemService) GetPublicDetail(ctx context.Context, principal *identity.AuthPrincipal, problemID uint64) (*ProblemDetailDTO, error) {
+	raw, err := s.GetPublic(ctx, principal, problemID)
+	if err != nil {
+		return nil, err
+	}
+	if raw.CurrentVersion == nil {
+		return nil, protocol.ErrNotFound
+	}
+	ownerName, _ := s.repo.FindOwnerDisplayName(ctx, raw.Problem.OwnerID)
+	samples := make([]SampleCaseDTO, 0, len(raw.Samples))
+	for _, tc := range raw.Samples {
+		if !tc.IsSample {
+			continue
+		}
+		samples = append(samples, SampleCaseDTO{
+			Ordinal:        tc.Ordinal,
+			Input:          s.readSampleText(ctx, tc.InputKey),
+			ExpectedOutput: s.readSampleText(ctx, tc.ExpectedKey),
+		})
+	}
+	return &ProblemDetailDTO{
+		ID:                strconv.FormatUint(raw.Problem.ID, 10),
+		Title:             raw.Problem.Title,
+		VersionID:         strconv.FormatUint(raw.CurrentVersion.ID, 10),
+		VersionNo:         raw.CurrentVersion.VersionNo,
+		StatementMarkdown: raw.CurrentVersion.StatementMD,
+		Difficulty:        raw.CurrentVersion.Difficulty,
+		CheckerType:       raw.CurrentVersion.CheckerType,
+		Limits: protocol.ExecutionLimits{
+			TimeLimitMS:      raw.CurrentVersion.TimeLimitMS,
+			WallLimitMS:      raw.CurrentVersion.WallLimitMS,
+			MemoryLimitKB:    raw.CurrentVersion.MemoryLimitKB,
+			OutputLimitBytes: raw.CurrentVersion.OutputLimitBytes,
+		},
+		Samples:         samples,
+		Language:        protocol.LangCPP17,
+		Languages:       protocol.AllLanguages(),
+		FeedbackPolicy:  "FULL",
+		HasVisibleCases: len(samples) > 0,
+		OwnerName:       ownerName,
+		Organization:    "软件工程课程组",
+		FullScore:       nil,
+	}, nil
+}
+
+func (s *ProblemService) readSampleText(ctx context.Context, key string) string {
+	if s.artifacts == nil || key == "" {
+		return ""
+	}
+	rc, err := s.artifacts.Open(ctx, key)
+	if err != nil {
+		return ""
+	}
+	defer rc.Close()
+	b, err := io.ReadAll(io.LimitReader(rc, 64*1024))
+	if err != nil {
+		return ""
+	}
+	return string(b)
+}
+
+func canManageProblem(actor *identity.AuthPrincipal, p *Problem) bool {
+	if actor == nil || p == nil {
+		return false
+	}
+	return actor.Role == protocol.RoleAdmin || p.OwnerID == actor.UserID
+}
+
+// GetVersionDraft 读取教师版本草稿详情（对应 GET /teacher/problem-versions/{id}）。
+func (s *ProblemService) GetVersionDraft(ctx context.Context, teacher *identity.AuthPrincipal, versionID uint64) (*ProblemVersionDraftDTO, error) {
+	v, p, err := s.repo.FindVersionByID(ctx, versionID)
+	if err != nil {
+		return nil, protocol.ErrNotFound
+	}
+	if !canManageProblem(teacher, p) {
+		return nil, protocol.ErrNotFound
+	}
+	return s.buildVersionDraftDTO(ctx, p, v)
+}
+
+func (s *ProblemService) buildVersionDraftDTO(ctx context.Context, p *Problem, v *ProblemVersion) (*ProblemVersionDraftDTO, error) {
+	cases, err := s.repo.ListTestCasesByVersion(ctx, s.db, v.ID)
+	if err != nil {
+		return nil, err
+	}
+	caseDTOs := make([]CaseMetaDTO, 0, len(cases))
+	for _, tc := range cases {
+		caseDTOs = append(caseDTOs, CaseMetaDTO{
+			ID:            strconv.FormatUint(tc.ID, 10),
+			Ordinal:       tc.Ordinal,
+			IsSample:      tc.IsSample,
+			InputBytes:    tc.InputBytes,
+			ExpectedBytes: tc.ExpectedBytes,
+			InputHash:     tc.InputHash,
+			ExpectedHash:  tc.ExpectedHash,
+		})
+	}
+	var valSubID *string
+	var valNote *string
+	if v.ValidationSubmissionID != nil {
+		idStr := strconv.FormatUint(*v.ValidationSubmissionID, 10)
+		valSubID = &idStr
+		valNote, _ = s.repo.FindValidationNote(ctx, *v.ValidationSubmissionID)
+	}
+	var readyAt *time.Time
+	if v.ReadyAt != nil {
+		t := v.ReadyAt.UTC()
+		readyAt = &t
+	}
+	return &ProblemVersionDraftDTO{
+		ID:                strconv.FormatUint(v.ID, 10),
+		ProblemID:         strconv.FormatUint(p.ID, 10),
+		ProblemTitle:      p.Title,
+		VersionNo:         v.VersionNo,
+		Status:            v.Status,
+		Revision:          v.Revision,
+		StatementMarkdown: v.StatementMD,
+		Difficulty:        v.Difficulty,
+		CheckerType:       v.CheckerType,
+		Limits: protocol.ExecutionLimits{
+			TimeLimitMS:      v.TimeLimitMS,
+			WallLimitMS:      v.WallLimitMS,
+			MemoryLimitKB:    v.MemoryLimitKB,
+			OutputLimitBytes: v.OutputLimitBytes,
+		},
+		Cases:                  caseDTOs,
+		ContentHash:            v.ContentHash,
+		ValidationSubmissionID: valSubID,
+		ValidationNote:         valNote,
+		ReadyAt:                readyAt,
+	}, nil
+}
+
 // CreateProblem 创建新题目与首个 DRAFT 版本（对应 UC-02、§6.1 POST /teacher/problems）。
 func (s *ProblemService) CreateProblem(ctx context.Context, teacher *identity.AuthPrincipal, title, statementMD string, difficulty protocol.Difficulty) (*Problem, *ProblemVersion, error) {
+	return s.CreateProblemWithVisibility(ctx, teacher, title, statementMD, difficulty, protocol.VisibilityPrivate)
+}
+
+// CreateProblemWithVisibility 创建题目并允许设置初始可见性（未发布 current_version_id 前仍不出现在公开题库）。
+func (s *ProblemService) CreateProblemWithVisibility(ctx context.Context, teacher *identity.AuthPrincipal, title, statementMD string, difficulty protocol.Difficulty, visibility protocol.ProblemVisibility) (*Problem, *ProblemVersion, error) {
+	if visibility != protocol.VisibilityPublic && visibility != protocol.VisibilityPrivate {
+		visibility = protocol.VisibilityPrivate
+	}
 	p := &Problem{
 		Title:      title,
 		OwnerID:    teacher.UserID,
-		Visibility: protocol.VisibilityPrivate,
+		Visibility: visibility,
 		Status:     protocol.ProblemActive,
 	}
 	v := &ProblemVersion{
@@ -122,7 +289,7 @@ func (s *ProblemService) CreateProblem(ctx context.Context, teacher *identity.Au
 	return p, v, nil
 }
 
-// ForkVersion 从既有版本复制新草稿版本，保障 READY 版本不可变（对应 BR-04、§6.1 POST /teacher/problems/{id}/versions）。
+// ForkVersion 从既有版本复制新草稿版本，保障 READY 版本不可变（sourceVersionID 为 0 时默认取最新版本，对应 BR-04）。
 func (s *ProblemService) ForkVersion(ctx context.Context, teacher *identity.AuthPrincipal, problemID, sourceVersionID uint64) (*ProblemVersion, error) {
 	var created *ProblemVersion
 	err := mysql.WithTx(ctx, s.db, func(tx *sqlx.Tx) error {
@@ -130,12 +297,20 @@ func (s *ProblemService) ForkVersion(ctx context.Context, teacher *identity.Auth
 		if err != nil {
 			return protocol.ErrNotFound
 		}
-		if p.OwnerID != teacher.UserID {
+		if !canManageProblem(teacher, p) {
 			return protocol.ErrNotFound
 		}
-		src, _, err := s.repo.FindVersionByID(ctx, sourceVersionID)
-		if err != nil || src.ProblemID != problemID {
-			return protocol.ErrNotFound
+		var src *ProblemVersion
+		if sourceVersionID == 0 {
+			src, err = s.repo.FindLatestVersionByProblemID(ctx, tx, problemID)
+			if err != nil {
+				return protocol.ErrNotFound
+			}
+		} else {
+			src, _, err = s.repo.FindVersionByID(ctx, sourceVersionID)
+			if err != nil || src.ProblemID != problemID {
+				return protocol.ErrNotFound
+			}
 		}
 		created, err = s.repo.CreateDraftVersionFrom(ctx, tx, problemID, src)
 		return err
@@ -162,7 +337,7 @@ func (s *ProblemService) UpdateDraftVersion(ctx context.Context, teacher *identi
 		if err != nil {
 			return protocol.ErrNotFound
 		}
-		if p.OwnerID != teacher.UserID {
+		if !canManageProblem(teacher, p) {
 			return protocol.ErrNotFound
 		}
 		if v.Status != protocol.VersionDraft {
@@ -225,7 +400,7 @@ func (s *ProblemService) UploadTestCase(
 		if err != nil {
 			return protocol.ErrNotFound
 		}
-		if p.OwnerID != teacher.UserID {
+		if !canManageProblem(teacher, p) {
 			return protocol.ErrNotFound
 		}
 		if v.Status != protocol.VersionDraft {
@@ -244,6 +419,89 @@ func (s *ProblemService) UploadTestCase(
 	return tc, nil
 }
 
+// UploadTestCaseSide 支持前端按 input / expected 单侧增量上传测试点内容（对应 §6.1 单文件上传）。
+func (s *ProblemService) UploadTestCaseSide(
+	ctx context.Context,
+	teacher *identity.AuthPrincipal,
+	versionID uint64,
+	ordinal uint16,
+	isSample bool,
+	kind protocol.ArtifactKind,
+	content string,
+) (*TestCase, error) {
+	if ordinal < 1 || ordinal > 10 {
+		return nil, fmt.Errorf("%w: ordinal must be 1..10", protocol.ErrValidation)
+	}
+	if kind != protocol.ArtifactInput && kind != protocol.ArtifactExpected {
+		return nil, fmt.Errorf("%w: kind must be input or expected", protocol.ErrValidation)
+	}
+	tmpPath, nBytes, sumHash, err := s.artifacts.PutTemp(ctx, strings.NewReader(content), maxTestCaseBytes)
+	if err != nil {
+		return nil, fmt.Errorf("%w: invalid case payload: %v", protocol.ErrValidation, err)
+	}
+	objKey, err := s.artifacts.CommitFromTemp(ctx, tmpPath, sumHash)
+	if err != nil {
+		return nil, err
+	}
+	emptyTmp, _, emptyHash, err := s.artifacts.PutTemp(ctx, strings.NewReader(""), maxTestCaseBytes)
+	if err != nil {
+		return nil, err
+	}
+	emptyKey, err := s.artifacts.CommitFromTemp(ctx, emptyTmp, emptyHash)
+	if err != nil {
+		return nil, err
+	}
+
+	var saved *TestCase
+	err = mysql.WithTx(ctx, s.db, func(tx *sqlx.Tx) error {
+		v, p, err := s.repo.LockVersionByID(ctx, tx, versionID)
+		if err != nil {
+			return protocol.ErrNotFound
+		}
+		if !canManageProblem(teacher, p) {
+			return protocol.ErrNotFound
+		}
+		if v.Status != protocol.VersionDraft {
+			return fmt.Errorf("%w: cannot modify test cases of non-DRAFT version", protocol.ErrConflict)
+		}
+		tc, findErr := s.repo.FindTestCaseByOrdinal(ctx, tx, versionID, ordinal)
+		if findErr != nil {
+			if !errors.Is(findErr, protocol.ErrNotFound) {
+				return findErr
+			}
+			tc = &TestCase{
+				ProblemVersionID: versionID,
+				Ordinal:          ordinal,
+				IsSample:         isSample,
+				InputKey:         emptyKey,
+				ExpectedKey:      emptyKey,
+				InputHash:        emptyHash,
+				ExpectedHash:     emptyHash,
+				InputBytes:       0,
+				ExpectedBytes:    0,
+			}
+		}
+		tc.IsSample = isSample
+		if kind == protocol.ArtifactInput {
+			tc.InputKey = objKey
+			tc.InputHash = sumHash
+			tc.InputBytes = uint32(nBytes)
+		} else {
+			tc.ExpectedKey = objKey
+			tc.ExpectedHash = sumHash
+			tc.ExpectedBytes = uint32(nBytes)
+		}
+		id, err := s.repo.UpsertTestCase(ctx, tx, tc)
+		if err != nil {
+			return err
+		}
+		tc.ID = id
+		saved = tc
+		return nil
+	})
+	return saved, err
+}
+
 // PublishProblem 将本题目某个 READY 版本设为当前公开入口或保留私有（对应 UC-02、§6.1 POST /teacher/problems/{id}/publish）。
 func (s *ProblemService) PublishProblem(ctx context.Context, teacher *identity.AuthPrincipal, problemID, versionID uint64, visibility protocol.ProblemVisibility) error {
 	return mysql.WithTx(ctx, s.db, func(tx *sqlx.Tx) error {
@@ -251,7 +509,7 @@ func (s *ProblemService) PublishProblem(ctx context.Context, teacher *identity.A
 		if err != nil {
 			return protocol.ErrNotFound
 		}
-		if p.OwnerID != teacher.UserID {
+		if !canManageProblem(teacher, p) {
 			return protocol.ErrNotFound
 		}
 		v, _, err := s.repo.LockVersionByID(ctx, tx, versionID)
@@ -293,7 +551,10 @@ func NewReferenceValidationService(db *sqlx.DB, repo ProblemRepository, enqueuer
 
 // ValidateVersion 锁定草稿、计算 content_hash、置为 VALIDATING 并入队 VALIDATION 提交（对应 UC-02、§5.3.4）。
 func (s *ReferenceValidationService) ValidateVersion(ctx context.Context, teacher *identity.AuthPrincipal, versionID uint64, language protocol.Language, sourceCode string) (uint64, error) {
-	if language != protocol.LangCPP17 {
+	if language == "" {
+		language = protocol.LangCPP17
+	}
+	if !protocol.IsSupportedLanguage(language) {
 		return 0, fmt.Errorf("%w: unsupported language", protocol.ErrValidation)
 	}
 	var submissionID uint64
@@ -302,7 +563,7 @@ func (s *ReferenceValidationService) ValidateVersion(ctx context.Context, teache
 		if err != nil {
 			return protocol.ErrNotFound
 		}
-		if p.OwnerID != teacher.UserID {
+		if !canManageProblem(teacher, p) {
 			return protocol.ErrNotFound
 		}
 		cases, err := s.repo.ListTestCasesByVersion(ctx, tx, versionID)

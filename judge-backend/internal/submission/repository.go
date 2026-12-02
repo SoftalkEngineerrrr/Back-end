@@ -18,6 +18,7 @@ type ResolvedContext struct {
 	ExamID             *uint64
 	ExamRecordID       *uint64
 	PaperItemID        *uint64
+	AllowedLanguages   []protocol.Language
 	HasProblemAccess   bool
 	IsExamMember       bool
 	ExamWindowOpen     bool
@@ -35,22 +36,33 @@ type SubmissionRepository interface {
 	LockUserAndGuardForSubmit(ctx context.Context, tx *sqlx.Tx, userID uint64) (lastSubmitAt *time.Time, userPending int, maxGlobal int, globalPending int, err error)
 	SaveWithAttemptAndOutbox(ctx context.Context, tx *sqlx.Tx, sub *Submission, dbNow time.Time) (attemptID uint64, err error)
 	FindViewDetail(ctx context.Context, submissionID uint64) (*SubmissionViewRecord, error)
-	ListViews(ctx context.Context, filter ListFilter) ([]SubmissionViewRecord, int64, error)
+	ListViews(ctx context.Context, filter ListFilter) ([]SubmissionListItemDTO, int64, error)
 }
 
 // SubmissionViewRecord 为带权限过滤所需的数据库只读投影（对应 S04、§5.4）。
 type SubmissionViewRecord struct {
 	Submission
-	ExamOwnerID *uint64
-	ActivePhase *protocol.JudgePhase
-	CompileLog  *string
-	Cases       []CaseResultView
+	ProblemID      uint64
+	ProblemTitle   string
+	VersionNo      uint32
+	Limits         protocol.ExecutionLimits
+	TotalCaseCount int
+	ExamID         *uint64
+	ExamTitle      *string
+	ExamOwnerID    *uint64
+	ActivePhase    *protocol.JudgePhase
+	CompileLog     *string
+	Cases          []CaseResultView
+	Attempts       []AttemptView
 }
 
 // ListFilter 定义提交列表查询条件（对应 §6.1 GET /submissions）。
 type ListFilter struct {
 	ViewerUserID uint64
 	ViewerRole   protocol.UserRole
+	ContextType  *protocol.ContextType
+	Status       *protocol.SubmissionStatus
+	Verdict      *protocol.Verdict
 	ExamID       *uint64
 	ProblemID    *uint64
 	Page         int

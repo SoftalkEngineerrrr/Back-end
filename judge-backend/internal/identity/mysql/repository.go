@@ -49,6 +49,31 @@ func (r *Repository) FindByID(ctx context.Context, id uint64) (*identity.User, e
 	return &u, nil
 }
 
+func (r *Repository) ListUsers(ctx context.Context, role *protocol.UserRole, activeOnly bool, page, size int) ([]identity.User, int64, error) {
+	where := "WHERE 1=1"
+	args := make([]any, 0, 4)
+	if role != nil {
+		where += " AND role = ?"
+		args = append(args, *role)
+	}
+	if activeOnly {
+		where += " AND status = 'ACTIVE'"
+	}
+	var total int64
+	if err := r.db.GetContext(ctx, &total, "SELECT COUNT(*) FROM app_user "+where, args...); err != nil {
+		return nil, 0, err
+	}
+	offset := (page - 1) * size
+	listArgs := append(append([]any{}, args...), size, offset)
+	q := `SELECT id, username, display_name, password_hash, role, status, last_submit_at, created_at, updated_at
+		FROM app_user ` + where + ` ORDER BY id ASC LIMIT ? OFFSET ?`
+	var users []identity.User
+	if err := r.db.SelectContext(ctx, &users, q, listArgs...); err != nil {
+		return nil, 0, err
+	}
+	return users, total, nil
+}
+
 func (r *Repository) Create(ctx context.Context, ext sqlx.ExecerContext, u *identity.User) (uint64, error) {
 	const q = `INSERT INTO app_user (username, display_name, password_hash, role, status)
 		VALUES (?, ?, ?, ?, ?)`

@@ -1,8 +1,10 @@
 package identity
 
 import (
+	"context"
 	"net/http"
 	"strconv"
+	"time"
 
 	"github.com/gin-gonic/gin"
 
@@ -12,6 +14,7 @@ import (
 
 const (
 	SessionCookieName = "oj_session"
+	CSRFCookieName    = "csrf_token"
 	CSRFHeaderName    = "X-CSRF-Token"
 	principalCtxKey   = "authPrincipal"
 )
@@ -40,6 +43,16 @@ type userSummaryDTO struct {
 	Status      protocol.UserStatus `json:"status"`
 }
 
+func toUserSummaryDTO(u *User) userSummaryDTO {
+	return userSummaryDTO{
+		ID:          strconv.FormatUint(u.ID, 10),
+		Username:    u.Username,
+		DisplayName: u.DisplayName,
+		Role:        u.Role,
+		Status:      u.Status,
+	}
+}
+
 // Login 处理 POST /api/v1/auth/login。
 func (h *AuthHandler) Login(c *gin.Context) {
 	var req loginRequest
@@ -52,17 +65,14 @@ func (h *AuthHandler) Login(c *gin.Context) {
 		RespondError(c, err)
 		return
 	}
+	maxAge := int(h.svc.sessionTTL.Seconds())
 	c.SetSameSite(http.SameSiteLaxMode)
-	c.SetCookie(SessionCookieName, res.RawToken, int(h.svc.sessionTTL.Seconds()), "/", "", h.cookieSecure, true)
+	c.SetCookie(SessionCookieName, res.RawToken, maxAge, "/", "", h.cookieSecure, true)
+	c.SetCookie(CSRFCookieName, res.CSRFToken, maxAge, "/", "", h.cookieSecure, false)
 	c.JSON(http.StatusOK, gin.H{
-		"user": userSummaryDTO{
-			ID:          strconv.FormatUint(res.User.ID, 10),
-			Username:    res.User.Username,
-			DisplayName: res.User.DisplayName,
-			Role:        res.User.Role,
-			Status:      res.User.Status,
-		},
-		"csrfToken": res.CSRFToken,
+		"user":       toUserSummaryDTO(res.User),
+		"serverTime": res.ServerTime.UTC().Format(time.RFC3339Nano),
+		"csrfToken":  res.CSRFToken,
 	})
 }
 
@@ -71,23 +81,36 @@ func (h *AuthHandler) Logout(c *gin.Context) {
 	if raw, err := c.Cookie(SessionCookieName); err == nil && raw != "" {
 		_ = h.svc.Logout(c.Request.Context(), raw)
 	}
+	c.SetSameSite(http.SameSiteLaxMode)
 	c.SetCookie(SessionCookieName, "", -1, "/", "", h.cookieSecure, true)
+	c.SetCookie(CSRFCookieName, "", -1, "/", "", h.cookieSecure, false)
 	c.Status(http.StatusNoContent)
 }
 
-// Me 处理 GET /api/v1/me。
+// Me 处理 GET /api/v1/me，返回对齐前端 MeResponse 的 { user, serverTime, csrfToken }。
 func (h *AuthHandler) Me(c *gin.Context) {
 	p, ok := PrincipalFromGin(c)
 	if !ok {
 		RespondError(c, protocol.ErrUnauthorized)
 		return
 	}
+	serverNow, err := h.svc.ServerNow(c.Request.Context())
+	if err != nil {
+		serverNow = time.Now().UTC()
+	}
+	csrfToken := h.svc.DeriveCSRFToken(p.TokenHash)
+	c.SetSameSite(http.SameSiteLaxMode)
+	c.SetCookie(CSRFCookieName, csrfToken, int(h.svc.sessionTTL.Seconds()), "/", "", h.cookieSecure, false)
 	c.JSON(http.StatusOK, gin.H{
-		"id":          strconv.FormatUint(p.UserID, 10),
-		"username":    p.Username,
-		"displayName": p.DisplayName,
-		"role":        p.Role,
-		"csrfToken":   h.svc.DeriveCSRFToken(p.TokenHash),
+		"user": userSummaryDTO{
+			ID:          strconv.FormatUint(p.UserID, 10),
+			Username:    p.Username,
+			DisplayName: p.DisplayName,
+			Role:        p.Role,
+			Status:      protocol.UserStatusActive,
+		},
+		"serverTime": serverNow.UTC().Format(time.RFC3339Nano),
+		"csrfToken":  csrfToken,
 	})
 }
 
@@ -166,14 +189,76 @@ func PrincipalFromGin(c *gin.Context) (*AuthPrincipal, bool) {
 	return p, ok
 }
 
-// AdminUserHandler 处理管理员用户管理接口（对应 UC-10、§6.1）。
+// AuditListFunc 提供管理员只读分页查询审计日志的窄回调。
+type AuditListFunc func(ctx context.Context, page, size int) ([]logging.AuditLogView, int64, error)
+
+// AdminUserHandler 处理管理员用户管理、审计日志查询与教师学生名单查询接口（对应 UC-10、§6.1）。
 type AdminUserHandler struct {
-	svc *IdentityService
+	svc       *IdentityService
+	listAudit AuditListFunc
 }
 
 // NewAdminUserHandler 创建管理员用户管理处理器。
-func NewAdminUserHandler(svc *IdentityService) *AdminUserHandler {
-	return &AdminUserHandler{svc: svc}
+func NewAdminUserHandler(svc *IdentityService, listAudit AuditListFunc) *AdminUserHandler {
+	return &AdminUserHandler{svc: svc, listAudit: listAudit}
+}
+
+// ListUsers 处理 GET /api/v1/admin/users。
+func (h *AdminUserHandler) ListUsers(c *gin.Context) {
+	page, _ := strconv.Atoi(c.DefaultQuery("page", "1"))
+	size, _ := strconv.Atoi(c.DefaultQuery("size", "20"))
+	if page <= 0 {
+		page = 1
+	}
+	if size <= 0 || size > 100 {
+		size = 20
+	}
+	users, total, err := h.svc.ListUsers(c.Request.Context(), page, size)
+	if err != nil {
+		RespondError(c, err)
+		return
+	}
+	items := make([]userSummaryDTO, 0, len(users))
+	for i := range users {
+		items = append(items, toUserSummaryDTO(&users[i]))
+	}
+	c.JSON(http.StatusOK, gin.H{"items": items, "total": total, "page": page, "size": size})
+}
+
+// ListStudents 处理 GET /api/v1/teacher/students，供教师在考试配置页勾选名单。
+func (h *AdminUserHandler) ListStudents(c *gin.Context) {
+	users, err := h.svc.ListActiveStudents(c.Request.Context())
+	if err != nil {
+		RespondError(c, err)
+		return
+	}
+	items := make([]userSummaryDTO, 0, len(users))
+	for i := range users {
+		items = append(items, toUserSummaryDTO(&users[i]))
+	}
+	c.JSON(http.StatusOK, items)
+}
+
+// ListAudit 处理 GET /api/v1/admin/audit。
+func (h *AdminUserHandler) ListAudit(c *gin.Context) {
+	page, _ := strconv.Atoi(c.DefaultQuery("page", "1"))
+	size, _ := strconv.Atoi(c.DefaultQuery("size", "20"))
+	if page <= 0 {
+		page = 1
+	}
+	if size <= 0 || size > 100 {
+		size = 20
+	}
+	if h.listAudit == nil {
+		c.JSON(http.StatusOK, gin.H{"items": []logging.AuditLogView{}, "total": 0, "page": page, "size": size})
+		return
+	}
+	items, total, err := h.listAudit(c.Request.Context(), page, size)
+	if err != nil {
+		RespondError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"items": items, "total": total, "page": page, "size": size})
 }
 
 type createUserRequest struct {
@@ -196,13 +281,7 @@ func (h *AdminUserHandler) CreateUser(c *gin.Context) {
 		RespondError(c, err)
 		return
 	}
-	c.JSON(http.StatusCreated, userSummaryDTO{
-		ID:          strconv.FormatUint(u.ID, 10),
-		Username:    u.Username,
-		DisplayName: u.DisplayName,
-		Role:        u.Role,
-		Status:      u.Status,
-	})
+	c.JSON(http.StatusCreated, toUserSummaryDTO(u))
 }
 
 type updateUserStatusRequest struct {
@@ -226,7 +305,12 @@ func (h *AdminUserHandler) UpdateUserStatus(c *gin.Context) {
 		RespondError(c, err)
 		return
 	}
-	c.Status(http.StatusNoContent)
+	updated, err := h.svc.GetUserByID(c.Request.Context(), targetID)
+	if err != nil {
+		c.Status(http.StatusNoContent)
+		return
+	}
+	c.JSON(http.StatusOK, toUserSummaryDTO(updated))
 }
 
 // RespondError 输出统一 JSON 错误格式并附带 requestId（对应 §6.1）。

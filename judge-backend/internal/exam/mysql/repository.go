@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strconv"
 	"time"
 
 	"github.com/jmoiron/sqlx"
@@ -33,6 +34,17 @@ func (r *Repository) CreatePaper(ctx context.Context, tx *sqlx.Tx, p *exam.Paper
 	return uint64(id), err
 }
 
+func (r *Repository) FindPaperByID(ctx context.Context, paperID uint64) (*exam.Paper, error) {
+	var p exam.Paper
+	if err := r.db.GetContext(ctx, &p, `SELECT id, owner_id, title, status, revision, created_at, sealed_at FROM paper WHERE id = ? LIMIT 1`, paperID); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, protocol.ErrNotFound
+		}
+		return nil, err
+	}
+	return &p, nil
+}
+
 func (r *Repository) LockPaperByID(ctx context.Context, tx *sqlx.Tx, paperID uint64) (*exam.Paper, error) {
 	var p exam.Paper
 	if err := tx.GetContext(ctx, &p, `SELECT id, owner_id, title, status, revision, created_at, sealed_at FROM paper WHERE id = ? FOR UPDATE`, paperID); err != nil {
@@ -42,6 +54,88 @@ func (r *Repository) LockPaperByID(ctx context.Context, tx *sqlx.Tx, paperID uin
 		return nil, err
 	}
 	return &p, nil
+}
+
+func (r *Repository) ListPapers(ctx context.Context, ownerID uint64, isAdmin bool, page, size int) ([]exam.PaperSummaryDTO, int64, error) {
+	where := "WHERE 1=1"
+	args := make([]any, 0, 2)
+	if !isAdmin {
+		where += " AND p.owner_id = ?"
+		args = append(args, ownerID)
+	}
+	var total int64
+	if err := r.db.GetContext(ctx, &total, `SELECT COUNT(*) FROM paper p `+where, args...); err != nil {
+		return nil, 0, err
+	}
+	offset := (page - 1) * size
+	q := `
+		SELECT p.id, p.title, p.status, p.revision,
+			(SELECT COUNT(*) FROM paper_item pi WHERE pi.paper_id = p.id) AS item_count,
+			COALESCE(p.sealed_at, p.created_at) AS updated_at
+		FROM paper p ` + where + `
+		ORDER BY p.id DESC LIMIT ? OFFSET ?`
+	listArgs := append(append([]any{}, args...), size, offset)
+	var rows []struct {
+		ID        uint64               `db:"id"`
+		Title     string               `db:"title"`
+		Status    protocol.PaperStatus `db:"status"`
+		Revision  uint32               `db:"revision"`
+		ItemCount int                  `db:"item_count"`
+		UpdatedAt time.Time            `db:"updated_at"`
+	}
+	if err := r.db.SelectContext(ctx, &rows, q, listArgs...); err != nil {
+		return nil, 0, err
+	}
+	out := make([]exam.PaperSummaryDTO, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, exam.PaperSummaryDTO{
+			ID:        strconv.FormatUint(row.ID, 10),
+			Title:     row.Title,
+			Status:    row.Status,
+			Revision:  row.Revision,
+			ItemCount: row.ItemCount,
+			UpdatedAt: row.UpdatedAt.UTC(),
+		})
+	}
+	return out, total, nil
+}
+
+func (r *Repository) ListPaperItemDetails(ctx context.Context, ext sqlx.QueryerContext, paperID uint64) ([]exam.PaperItemDetailDTO, error) {
+	const q = `
+		SELECT
+			pi.problem_version_id, pv.problem_id, p.title, pi.ordinal,
+			pi.full_score, pv.version_no, (pv.status = 'READY') AS ready
+		FROM paper_item pi
+		JOIN problem_version pv ON pv.id = pi.problem_version_id
+		JOIN problem p ON p.id = pv.problem_id
+		WHERE pi.paper_id = ?
+		ORDER BY pi.ordinal ASC`
+	var rows []struct {
+		ProblemVersionID uint64 `db:"problem_version_id"`
+		ProblemID        uint64 `db:"problem_id"`
+		Title            string `db:"title"`
+		Ordinal          uint16 `db:"ordinal"`
+		FullScore        string `db:"full_score"`
+		VersionNo        uint32 `db:"version_no"`
+		Ready            bool   `db:"ready"`
+	}
+	if err := sqlx.SelectContext(ctx, ext, &rows, q, paperID); err != nil {
+		return nil, err
+	}
+	out := make([]exam.PaperItemDetailDTO, 0, len(rows))
+	for _, row := range rows {
+		fs, _ := strconv.ParseFloat(row.FullScore, 64)
+		out = append(out, exam.PaperItemDetailDTO{
+			ProblemVersionID: strconv.FormatUint(row.ProblemVersionID, 10),
+			ProblemID:        strconv.FormatUint(row.ProblemID, 10),
+			Title:            row.Title,
+			Ordinal:          row.Ordinal,
+			FullScore:        fs,
+			VersionNo:        row.VersionNo,
+			Ready:            row.Ready,
+		})
+	}
+	return out, nil
 }
 
 func (r *Repository) ReplacePaperItems(ctx context.Context, tx *sqlx.Tx, paperID uint64, expectedRevision uint32, items []exam.PaperItem) error {
@@ -75,7 +169,7 @@ func (r *Repository) ListPaperItems(ctx context.Context, ext sqlx.QueryerContext
 	return items, err
 }
 
-func (r *Repository) CountDistinctProblemsInPaper(ctx context.Context, tx *sqlx.Tx, paperID uint64) (int, int, int, error) {
+func (r *Repository) CountDistinctProblemsInPaper(ctx context.Context, ext sqlx.QueryerContext, paperID uint64) (int, int, int, error) {
 	const q = `
 		SELECT
 			COUNT(*) AS total,
@@ -89,7 +183,7 @@ func (r *Repository) CountDistinctProblemsInPaper(ctx context.Context, tx *sqlx.
 		DistinctProblems int `db:"distinct_problems"`
 		ReadyCount       int `db:"ready_count"`
 	}
-	if err := tx.GetContext(ctx, &row, q, paperID); err != nil {
+	if err := sqlx.GetContext(ctx, ext, &row, q, paperID); err != nil {
 		return 0, 0, 0, err
 	}
 	return row.Total, row.DistinctProblems, row.ReadyCount, nil
@@ -150,11 +244,178 @@ func (r *Repository) ListExamsForUser(ctx context.Context, userID uint64, role p
 	return items, err
 }
 
+func (r *Repository) ListExamSummariesForUser(ctx context.Context, userID uint64, role protocol.UserRole, teacherOnly bool, dbNow time.Time, page, size int) ([]exam.ExamSummaryDTO, int64, error) {
+	where := "WHERE (e.owner_id = ? OR (m.user_id IS NOT NULL AND e.state <> 'DRAFT'))"
+	args := []any{userID, userID}
+	if role == protocol.RoleAdmin {
+		where = "WHERE 1=1"
+		args = []any{userID}
+	} else if teacherOnly {
+		where = "WHERE e.owner_id = ?"
+		args = []any{userID, userID}
+	}
+	countQ := `SELECT COUNT(DISTINCT e.id) FROM exam e LEFT JOIN exam_member m ON m.exam_id = e.id AND m.user_id = ? ` + where
+	var total int64
+	if err := r.db.GetContext(ctx, &total, countQ, args...); err != nil {
+		return nil, 0, err
+	}
+	offset := (page - 1) * size
+	q := `
+		SELECT
+			e.id, e.owner_id, e.title, e.state, e.start_at, e.end_at,
+			pa.title AS paper_title, u.display_name AS owner_name,
+			(SELECT COUNT(*) FROM exam_member em WHERE em.exam_id = e.id) AS member_count,
+			(m.user_id IS NOT NULL) AS is_member
+		FROM exam e
+		JOIN paper pa ON pa.id = e.paper_id
+		JOIN app_user u ON u.id = e.owner_id
+		LEFT JOIN exam_member m ON m.exam_id = e.id AND m.user_id = ? ` + where + `
+		ORDER BY e.start_at DESC, e.id DESC
+		LIMIT ? OFFSET ?`
+	listArgs := append(append([]any{}, args...), size, offset)
+	var rows []struct {
+		ID          uint64             `db:"id"`
+		OwnerID     uint64             `db:"owner_id"`
+		Title       string             `db:"title"`
+		State       protocol.ExamState `db:"state"`
+		StartAt     time.Time          `db:"start_at"`
+		EndAt       time.Time          `db:"end_at"`
+		PaperTitle  string             `db:"paper_title"`
+		OwnerName   string             `db:"owner_name"`
+		MemberCount int                `db:"member_count"`
+		IsMember    bool               `db:"is_member"`
+	}
+	if err := r.db.SelectContext(ctx, &rows, q, listArgs...); err != nil {
+		return nil, 0, err
+	}
+	out := make([]exam.ExamSummaryDTO, 0, len(rows))
+	for _, row := range rows {
+		eObj := exam.Exam{State: row.State, StartAt: row.StartAt, EndAt: row.EndAt}
+		var mc *int
+		if role == protocol.RoleAdmin || row.OwnerID == userID {
+			v := row.MemberCount
+			mc = &v
+		}
+		out = append(out, exam.ExamSummaryDTO{
+			ID:          strconv.FormatUint(row.ID, 10),
+			Title:       row.Title,
+			State:       eObj.EffectiveState(dbNow),
+			StartAt:     row.StartAt.UTC(),
+			EndAt:       row.EndAt.UTC(),
+			PaperTitle:  row.PaperTitle,
+			OwnerName:   row.OwnerName,
+			MemberCount: mc,
+			IsMember:    row.IsMember,
+		})
+	}
+	return out, total, nil
+}
+
+func (r *Repository) FindExamMeta(ctx context.Context, examID uint64) (string, string, int, error) {
+	const q = `
+		SELECT pa.title AS paper_title, u.display_name AS owner_name,
+			(SELECT COUNT(*) FROM exam_member em WHERE em.exam_id = e.id) AS member_count
+		FROM exam e
+		JOIN paper pa ON pa.id = e.paper_id
+		JOIN app_user u ON u.id = e.owner_id
+		WHERE e.id = ? LIMIT 1`
+	var row struct {
+		PaperTitle  string `db:"paper_title"`
+		OwnerName   string `db:"owner_name"`
+		MemberCount int    `db:"member_count"`
+	}
+	if err := r.db.GetContext(ctx, &row, q, examID); err != nil {
+		return "", "", 0, err
+	}
+	return row.PaperTitle, row.OwnerName, row.MemberCount, nil
+}
+
+func (r *Repository) ListExamMembers(ctx context.Context, ext sqlx.QueryerContext, examID uint64) ([]exam.ExamMemberDTO, error) {
+	const q = `
+		SELECT u.id AS user_id, u.display_name, u.username, er.joined_at
+		FROM exam_member em
+		JOIN app_user u ON u.id = em.user_id
+		LEFT JOIN exam_record er ON er.exam_id = em.exam_id AND er.user_id = em.user_id
+		WHERE em.exam_id = ?
+		ORDER BY u.id ASC`
+	var rows []struct {
+		UserID      uint64     `db:"user_id"`
+		DisplayName string     `db:"display_name"`
+		Username    string     `db:"username"`
+		JoinedAt    *time.Time `db:"joined_at"`
+	}
+	if err := sqlx.SelectContext(ctx, ext, &rows, q, examID); err != nil {
+		return nil, err
+	}
+	out := make([]exam.ExamMemberDTO, 0, len(rows))
+	for _, row := range rows {
+		var jt *time.Time
+		if row.JoinedAt != nil {
+			t := row.JoinedAt.UTC()
+			jt = &t
+		}
+		out = append(out, exam.ExamMemberDTO{
+			UserID:      strconv.FormatUint(row.UserID, 10),
+			DisplayName: row.DisplayName,
+			Username:    row.Username,
+			JoinedAt:    jt,
+		})
+	}
+	return out, nil
+}
+
+func (r *Repository) ListExamProblemsForViewer(ctx context.Context, examID, userID uint64) ([]exam.ExamProblemSummaryDTO, error) {
+	const q = `
+		SELECT
+			pv.problem_id, pi.ordinal, pi.full_score, p.title, pv.version_no, pv.difficulty,
+			(SELECT COUNT(*)
+			 FROM submission s
+			 JOIN exam_record er ON er.id = s.exam_record_id
+			 WHERE er.exam_id = e.id AND er.user_id = ? AND s.paper_item_id = pi.id) AS submission_count
+		FROM exam e
+		JOIN paper_item pi ON pi.paper_id = e.paper_id
+		JOIN problem_version pv ON pv.id = pi.problem_version_id
+		JOIN problem p ON p.id = pv.problem_id
+		WHERE e.id = ?
+		ORDER BY pi.ordinal ASC`
+	var rows []struct {
+		ProblemID       uint64              `db:"problem_id"`
+		Ordinal         uint16              `db:"ordinal"`
+		FullScore       string              `db:"full_score"`
+		Title           string              `db:"title"`
+		VersionNo       uint32              `db:"version_no"`
+		Difficulty      protocol.Difficulty `db:"difficulty"`
+		SubmissionCount int                 `db:"submission_count"`
+	}
+	if err := r.db.SelectContext(ctx, &rows, q, userID, examID); err != nil {
+		return nil, err
+	}
+	out := make([]exam.ExamProblemSummaryDTO, 0, len(rows))
+	for _, row := range rows {
+		fs, _ := strconv.ParseFloat(row.FullScore, 64)
+		out = append(out, exam.ExamProblemSummaryDTO{
+			ProblemID:       strconv.FormatUint(row.ProblemID, 10),
+			Ordinal:         row.Ordinal,
+			FullScore:       fs,
+			Title:           row.Title,
+			VersionNo:       row.VersionNo,
+			Difficulty:      row.Difficulty,
+			SubmissionCount: row.SubmissionCount,
+		})
+	}
+	return out, nil
+}
+
 func (r *Repository) ReplaceExamMembers(ctx context.Context, tx *sqlx.Tx, examID uint64, userIDs []uint64) error {
 	if _, err := tx.ExecContext(ctx, `DELETE FROM exam_member WHERE exam_id = ?`, examID); err != nil {
 		return err
 	}
+	seen := make(map[uint64]struct{}, len(userIDs))
 	for _, uid := range userIDs {
+		if _, dup := seen[uid]; dup {
+			continue
+		}
+		seen[uid] = struct{}{}
 		if _, err := tx.ExecContext(ctx, `INSERT INTO exam_member (exam_id, user_id) VALUES (?, ?)`, examID, uid); err != nil {
 			return err
 		}
@@ -217,18 +478,23 @@ func (r *Repository) FindExamProblemDetail(ctx context.Context, examID, problemI
 			pi.id AS paper_item_id,
 			pv.problem_id AS problem_id,
 			pv.id AS problem_version_id,
+			pv.version_no AS version_no,
 			p.title AS title,
 			pv.statement_md AS statement_md,
+			pv.difficulty AS difficulty,
 			pv.checker_type AS checker_type,
 			pv.time_limit_ms AS time_limit_ms,
 			pv.wall_limit_ms AS wall_limit_ms,
 			pv.memory_limit_kb AS memory_limit_kb,
 			pv.output_limit_bytes AS output_limit_bytes,
-			pi.full_score AS full_score
+			pi.full_score AS full_score,
+			CAST(e.allowed_languages AS CHAR) AS allowed_languages,
+			u.display_name AS owner_name
 		FROM exam e
 		JOIN paper_item pi ON pi.paper_id = e.paper_id
 		JOIN problem_version pv ON pv.id = pi.problem_version_id
 		JOIN problem p ON p.id = pv.problem_id
+		JOIN app_user u ON u.id = p.owner_id
 		WHERE e.id = ? AND pv.problem_id = ?
 		LIMIT 1`
 	var detail exam.ExamProblemDetail
@@ -239,7 +505,7 @@ func (r *Repository) FindExamProblemDetail(ctx context.Context, examID, problemI
 		return nil, err
 	}
 	const sampleQ = `
-		SELECT ordinal, input_hash
+		SELECT ordinal, input_key, expected_key, input_hash
 		FROM test_case
 		WHERE problem_version_id = ? AND is_sample = TRUE
 		ORDER BY ordinal ASC`
@@ -273,7 +539,6 @@ func (r *Repository) CloseExamWithGrades(ctx context.Context, tx *sqlx.Tx, examI
 	return err
 }
 
-// CountPendingByExam 统计本场考试仍处于非终态（QUEUED/RUNNING/RETRY_WAIT）的提交数。
 func (r *Repository) CountPendingByExam(ctx context.Context, ext sqlx.QueryerContext, examID uint64) (int64, error) {
 	const q = `
 		SELECT COUNT(*)
@@ -285,19 +550,30 @@ func (r *Repository) CountPendingByExam(ctx context.Context, ext sqlx.QueryerCon
 	return cnt, err
 }
 
-// ListSystemErrorIDsByExam 返回本场考试尚未解决的 SYSTEM_ERROR 提交编号（阻止成绩发布，对应 BR-09、BR-13）。
-func (r *Repository) ListSystemErrorIDsByExam(ctx context.Context, ext sqlx.QueryerContext, examID uint64) ([]uint64, error) {
+func (r *Repository) ListPendingSubmissionIDsByExam(ctx context.Context, ext sqlx.QueryerContext, examID uint64) ([]uint64, error) {
 	const q = `
 		SELECT s.id
 		FROM submission s
 		JOIN exam_record er ON er.id = s.exam_record_id
-		WHERE er.exam_id = ? AND s.status = 'FAILED' AND s.final_verdict = 'SYSTEM_ERROR'`
+		WHERE er.exam_id = ? AND s.status IN ('QUEUED', 'RUNNING', 'RETRY_WAIT')
+		ORDER BY s.id ASC`
 	var ids []uint64
 	err := sqlx.SelectContext(ctx, ext, &ids, q, examID)
 	return ids, err
 }
 
-// ListAcceptedRecordItems 基于 active_attempt 有效终态结果聚合本场考试 AC 的题项（对应 §5.4、BR-10、BR-15）。
+func (r *Repository) ListSystemErrorIDsByExam(ctx context.Context, ext sqlx.QueryerContext, examID uint64) ([]uint64, error) {
+	const q = `
+		SELECT s.id
+		FROM submission s
+		JOIN exam_record er ON er.id = s.exam_record_id
+		WHERE er.exam_id = ? AND s.status = 'FAILED' AND s.final_verdict = 'SYSTEM_ERROR'
+		ORDER BY s.id ASC`
+	var ids []uint64
+	err := sqlx.SelectContext(ctx, ext, &ids, q, examID)
+	return ids, err
+}
+
 func (r *Repository) ListAcceptedRecordItems(ctx context.Context, ext sqlx.QueryerContext, examID uint64) ([]exam.AcceptedRecordItem, error) {
 	const q = `
 		SELECT DISTINCT s.exam_record_id, s.paper_item_id
@@ -312,4 +588,32 @@ func (r *Repository) ListAcceptedRecordItems(ctx context.Context, ext sqlx.Query
 	var items []exam.AcceptedRecordItem
 	err := sqlx.SelectContext(ctx, ext, &items, q, examID)
 	return items, err
+}
+
+func (r *Repository) ListMemberSubmissionStats(ctx context.Context, ext sqlx.QueryerContext, examID uint64) ([]exam.MemberSubmissionStat, error) {
+	const q = `
+		SELECT
+			er.user_id,
+			COUNT(s.id) AS submitted_count,
+			COALESCE(SUM(CASE WHEN s.status IN ('QUEUED', 'RUNNING', 'RETRY_WAIT') THEN 1 ELSE 0 END), 0) AS pending_count,
+			COALESCE(SUM(CASE WHEN s.status = 'FAILED' AND s.final_verdict = 'SYSTEM_ERROR' THEN 1 ELSE 0 END), 0) AS system_error_count
+		FROM exam_record er
+		LEFT JOIN submission s ON s.exam_record_id = er.id
+		WHERE er.exam_id = ?
+		GROUP BY er.user_id`
+	var stats []exam.MemberSubmissionStat
+	err := sqlx.SelectContext(ctx, ext, &stats, q, examID)
+	return stats, err
+}
+
+func (r *Repository) ListStudentItemVerdicts(ctx context.Context, ext sqlx.QueryerContext, examID, userID uint64) ([]exam.StudentItemVerdict, error) {
+	const q = `
+		SELECT s.paper_item_id, s.id AS submission_id, s.final_verdict AS verdict
+		FROM submission s
+		JOIN exam_record er ON er.id = s.exam_record_id
+		WHERE er.exam_id = ? AND er.user_id = ? AND s.paper_item_id IS NOT NULL
+		ORDER BY (CASE WHEN s.final_verdict = 'AC' THEN 0 ELSE 1 END), s.id DESC`
+	var rows []exam.StudentItemVerdict
+	err := sqlx.SelectContext(ctx, ext, &rows, q, examID, userID)
+	return rows, err
 }
