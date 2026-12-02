@@ -1,0 +1,356 @@
+openapi: 3.0.3
+info:
+  title: 在线编程评测与考试平台 REST API 契约
+  version: 1.2.0
+  description: >
+    前后端统一接口契约（严格对齐《系统分析与设计》§6.1–§6.2 及前端 judge-front/src/api/types.ts）。
+    所有主键 ID 使用十进制字符串，所有时间使用带 Z 的 UTC ISO-8601 字符串。
+servers:
+  - url: /api/v1
+    description: 公开业务 API（同源反代）
+  - url: http://127.0.0.1:8081/internal/v1
+    description: 内部评测执行接口（仅受限内网 Worker 访问）
+
+components:
+  securitySchemes:
+    sessionCookie:
+      type: apiKey
+      in: cookie
+      name: oj_session
+    csrfHeader:
+      type: apiKey
+      in: header
+      name: X-CSRF-Token
+    workerBearer:
+      type: http
+      scheme: bearer
+  schemas:
+    ErrorResponse:
+      type: object
+      required: [code, message, requestId]
+      properties:
+        code: { type: string }
+        message: { type: string }
+        requestId: { type: string }
+    UserSummary:
+      type: object
+      required: [id, username, displayName, role, status]
+      properties:
+        id: { type: string }
+        username: { type: string }
+        displayName: { type: string }
+        role: { type: string, enum: [STUDENT, TEACHER, ADMIN] }
+        status: { type: string, enum: [ACTIVE, DISABLED] }
+    MeResponse:
+      type: object
+      required: [user, serverTime]
+      properties:
+        user: { $ref: '#/components/schemas/UserSummary' }
+        serverTime: { type: string, format: date-time }
+        csrfToken: { type: string }
+    RunLimits:
+      type: object
+      required: [timeLimitMs, wallLimitMs, memoryLimitKb, outputLimitBytes]
+      properties:
+        timeLimitMs: { type: integer }
+        wallLimitMs: { type: integer }
+        memoryLimitKb: { type: integer }
+        outputLimitBytes: { type: integer }
+    SubmitRequest:
+      type: object
+      required: [problemId, language, sourceCode]
+      properties:
+        problemId: { type: string }
+        examId: { type: string, nullable: true }
+        language: { type: string, enum: [CPP17, C11, PY3, JAVA17] }
+        sourceCode: { type: string, minLength: 1, maxLength: 65536 }
+    SubmitResponse:
+      type: object
+      required: [submissionId, status, acceptedAt, pollAfterMs, requestId]
+      properties:
+        submissionId: { type: string }
+        status: { type: string, enum: [QUEUED, RUNNING, RETRY_WAIT, FINISHED, FAILED] }
+        acceptedAt: { type: string, format: date-time }
+        pollAfterMs: { type: integer }
+        requestId: { type: string }
+
+paths:
+  /health:
+    get:
+      summary: 健康检查
+      responses:
+        '200': { description: OK }
+  /auth/login:
+    post:
+      summary: 登录建立服务端 Cookie 会话并签发 CSRF 令牌
+      responses:
+        '200':
+          description: 登录成功
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/MeResponse' }
+        '401': { description: 认证失败 }
+  /auth/logout:
+    post:
+      summary: 撤销当前服务端会话
+      security: [{ sessionCookie: [], csrfHeader: [] }]
+      responses:
+        '204': { description: 已注销 }
+  /me:
+    get:
+      summary: 获取当前登录用户概要与服务端 UTC 时间
+      security: [{ sessionCookie: [] }]
+      responses:
+        '200':
+          description: 当前会话信息
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/MeResponse' }
+  /problems:
+    get:
+      summary: 分页查询公开练习题（支持 keyword、difficulty、page、size）
+      security: [{ sessionCookie: [] }]
+      responses:
+        '200': { description: PageResult<ProblemSummary> }
+  /problems/{id}:
+    get:
+      summary: 查询公开题目当前 READY 版本详情与公开样例（严格屏蔽隐藏测试点）
+      security: [{ sessionCookie: [] }]
+      responses:
+        '200': { description: ProblemDetail }
+        '404': { description: 不存在或无权访问 }
+  /submissions:
+    post:
+      summary: 正式练习或考试代码提交（必须携带 UUID Idempotency-Key）
+      security: [{ sessionCookie: [], csrfHeader: [] }]
+      parameters:
+        - in: header
+          name: Idempotency-Key
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/SubmitRequest' }
+      responses:
+        '202':
+          description: 已持久化接收并写入 Outbox
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SubmitResponse' }
+        '409': { description: 幂等冲突或考试未开放 }
+        '422': { description: 参数非法 }
+        '429': { description: 配额或全局队列上限触发 }
+    get:
+      summary: 查询本人提交历史或教师所属考试提交
+      security: [{ sessionCookie: [] }]
+      responses:
+        '200': { description: PageResult<SubmissionListItem> }
+  /submissions/{id}:
+    get:
+      summary: 对象级授权查询提交详情与脱敏反馈（遵循 BR-08 / BR-12）
+      security: [{ sessionCookie: [] }]
+      responses:
+        '200': { description: SubmissionDetail }
+        '404': { description: 不存在或无权访问 }
+  /exams:
+    get:
+      summary: 查询本人参与或拥有的考试列表
+      security: [{ sessionCookie: [] }]
+      responses:
+        '200': { description: PageResult<ExamSummary> }
+  /exams/{id}:
+    get:
+      summary: 查询考试概要与服务端时间（未开考不返回题面）
+      security: [{ sessionCookie: [] }]
+      responses:
+        '200': { description: ExamDetail }
+  /exams/{id}/enter:
+    post:
+      summary: 名单考生幂等进入考试并创建 exam_record
+      security: [{ sessionCookie: [], csrfHeader: [] }]
+      responses:
+        '200': { description: EnterExamResponse }
+  /exams/{id}/problems/{problemId}:
+    get:
+      summary: 获取试卷中固定版本的题目详情（开考前考生不可读）
+      security: [{ sessionCookie: [] }]
+      responses:
+        '200': { description: ProblemDetail }
+  /exams/{id}/my-grade:
+    get:
+      summary: 查询本人考试成绩（仅 CLOSED 后返回分题明细）
+      security: [{ sessionCookie: [] }]
+      responses:
+        '200': { description: MyGrade }
+  /teacher/problems:
+    get:
+      summary: 教师本人题目列表（含 latestVersionId）
+      security: [{ sessionCookie: [] }]
+      responses:
+        '200': { description: PageResult<ProblemSummary> }
+    post:
+      summary: 创建新题目与首个 DRAFT 版本
+      security: [{ sessionCookie: [], csrfHeader: [] }]
+      responses:
+        '201': { description: ProblemVersionDraft }
+  /teacher/problems/{id}/versions:
+    post:
+      summary: 复制新草稿版本（不修改已有 READY 版本）
+      security: [{ sessionCookie: [], csrfHeader: [] }]
+      responses:
+        '201': { description: ProblemVersionDraft }
+  /teacher/problems/{id}/publish:
+    post:
+      summary: 指定 READY 版本为题目入口并设置可见性
+      security: [{ sessionCookie: [], csrfHeader: [] }]
+      responses:
+        '200': { description: 发布结果 }
+  /teacher/problem-versions/{id}:
+    get:
+      summary: 读取题目版本草稿与测试点元数据
+      security: [{ sessionCookie: [] }]
+      responses:
+        '200': { description: ProblemVersionDraft }
+    put:
+      summary: 使用 revision 乐观锁保存草稿版本
+      security: [{ sessionCookie: [], csrfHeader: [] }]
+      responses:
+        '200': { description: ProblemVersionDraft }
+        '409': { description: revision 过期或非 DRAFT 状态 }
+  /teacher/problem-versions/{id}/cases:
+    post:
+      summary: 上传测试点（兼容 JSON 单侧增量与 multipart 双文件）
+      security: [{ sessionCookie: [], csrfHeader: [] }]
+      responses:
+        '201': { description: ProblemVersionDraft }
+  /teacher/problem-versions/{id}/validate:
+    post:
+      summary: 用参考程序发起异步校验，版本进入 VALIDATING
+      security: [{ sessionCookie: [], csrfHeader: [] }]
+      responses:
+        '202': { description: 校验提交编号 }
+  /teacher/ready-versions:
+    get:
+      summary: 组卷可选的 READY 题目版本列表
+      security: [{ sessionCookie: [] }]
+      responses:
+        '200': { description: ReadyVersionOption[] }
+  /teacher/students:
+    get:
+      summary: 导入名单可选的启用状态学生列表
+      security: [{ sessionCookie: [] }]
+      responses:
+        '200': { description: UserSummary[] }
+  /teacher/papers:
+    get:
+      summary: 教师试卷列表
+      security: [{ sessionCookie: [] }]
+      responses:
+        '200': { description: PageResult<PaperSummary> }
+    post:
+      summary: 创建草稿试卷
+      security: [{ sessionCookie: [], csrfHeader: [] }]
+      responses:
+        '201': { description: PaperDetail }
+  /teacher/papers/{id}:
+    get:
+      summary: 试卷详情与题项列表
+      security: [{ sessionCookie: [] }]
+      responses:
+        '200': { description: PaperDetail }
+  /teacher/papers/{id}/items:
+    put:
+      summary: 使用 revision 乐观锁整卷替换试卷题项
+      security: [{ sessionCookie: [], csrfHeader: [] }]
+      responses:
+        '200': { description: PaperDetail }
+  /teacher/exams:
+    get:
+      summary: 教师考试列表
+      security: [{ sessionCookie: [] }]
+      responses:
+        '200': { description: PageResult<ExamSummary> }
+    post:
+      summary: 创建考试草稿
+      security: [{ sessionCookie: [], csrfHeader: [] }]
+      responses:
+        '201': { description: ExamDraft }
+  /teacher/exams/{id}:
+    get:
+      summary: 教师考试详情与名单
+      security: [{ sessionCookie: [] }]
+      responses:
+        '200': { description: ExamDraft }
+  /teacher/exams/{id}/members:
+    put:
+      summary: 替换草稿考试名单
+      security: [{ sessionCookie: [], csrfHeader: [] }]
+      responses:
+        '200': { description: ExamDraft }
+  /teacher/exams/{id}/publish-check:
+    get:
+      summary: 考试发布前预检
+      security: [{ sessionCookie: [] }]
+      responses:
+        '200': { description: ExamPublishCheck }
+  /teacher/exams/{id}/publish:
+    post:
+      summary: 校验、封存试卷并发布考试
+      security: [{ sessionCookie: [], csrfHeader: [] }]
+      responses:
+        '200': { description: ExamPublishCheck }
+  /teacher/exams/{id}/cancel:
+    post:
+      summary: 开考前取消考试（原因必填）
+      security: [{ sessionCookie: [], csrfHeader: [] }]
+      responses:
+        '200': { description: ExamDraft }
+  /teacher/exams/{id}/grades:
+    get:
+      summary: 成绩汇总预览与阻塞项清单
+      security: [{ sessionCookie: [] }]
+      responses:
+        '200': { description: ExamGradeSummary }
+  /teacher/exams/{id}/grades/publish:
+    post:
+      summary: 冻结总分并发布成绩（有待评测或 SYSTEM_ERROR 时 409）
+      security: [{ sessionCookie: [], csrfHeader: [] }]
+      responses:
+        '200': { description: ExamGradeSummary }
+  /admin/users:
+    get:
+      summary: 管理员分页查询账户列表
+      security: [{ sessionCookie: [] }]
+      responses:
+        '200': { description: PageResult<UserSummary> }
+    post:
+      summary: 管理员创建账户并写审计日志
+      security: [{ sessionCookie: [], csrfHeader: [] }]
+      responses:
+        '201': { description: UserSummary }
+  /admin/users/{id}/status:
+    patch:
+      summary: 停用/启用账户（停用立即撤销其全部有效会话并审计）
+      security: [{ sessionCookie: [], csrfHeader: [] }]
+      responses:
+        '200': { description: UserSummary }
+  /admin/judge/tasks:
+    get:
+      summary: 管理员分页查看评测任务队列视图
+      security: [{ sessionCookie: [] }]
+      responses:
+        '200': { description: PageResult<JudgeTaskRow> }
+  /admin/submissions/{id}/recover:
+    post:
+      summary: 管理员人工恢复 FAILED 提交（已 CLOSED 考试拒绝）
+      security: [{ sessionCookie: [], csrfHeader: [] }]
+      responses:
+        '200': { description: 恢复结果 }
+  /admin/audit:
+    get:
+      summary: 管理员分页查看敏感操作审计日志
+      security: [{ sessionCookie: [] }]
+      responses:
+        '200': { description: PageResult<AuditEntry> }
