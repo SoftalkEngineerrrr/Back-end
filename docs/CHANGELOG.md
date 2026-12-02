@@ -31,3 +31,7 @@
 - `internal/submission/policy_test.go`：补全 8 条基本路径（BP-01..BP-08）、多字节 UTF-8 65536/65537 边界、2 秒提交间隔与考试语言白名单单元测试；
 - `internal/identity/handler_test.go`：新增 `httptest` 接口契约测试，覆盖登录态、`/me`（`serverTime`+`csrfToken`）、CSRF 写保护与角色权限拦截；
 - `tests/integration/e2e_integration_test.go`：新增真实 MySQL 8.4 + RabbitMQ 3.13 + API + Worker 全链路端到端集成测试，覆盖 FT-01..FT-10、BR-08/BR-12/BR-14、IT-01（幂等）与 IT-08（重复回报幂等）。
+
+### M6 & M7 — 前后端全栈真实联调验证与文档收尾 (2026-12-02)
+- 完成与 `SoftalkEngineerrrr/Front-end` (`feat/backend-integration`, `VITE_USE_MOCK=false`) 的真实全栈浏览器联调（MySQL 8.4 + Go 主应用 + Go Worker `worker-1`），验证学生（C++17 练习 AC 1ms/1.81MB + 考试 Python 3 AC `VERDICT_ONLY`）、教师（题库版本 + 考试成绩汇总）、管理员（运维队列 + 账户管理 + 会话注销落库）三条主链路 0 控制台报错、0 HTTP 5xx；
+- GitHub Actions CI (`#46845904987`) 单元/静态检查与真实 MySQL 8.4 + RabbitMQ 3.13 集成测试全绿通过，同步合入 `main` 主干。
