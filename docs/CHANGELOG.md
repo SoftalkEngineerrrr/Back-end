@@ -25,3 +25,9 @@
 - 新增 `judge-backend/cmd/seed`：幂等初始化 `admin`/`teacher`/`student`/`student2` 账户（默认密码 `demo1234`）、3 道含真实公开样例与隐藏测试点的自编题、封存试卷与 2 场演示考试（进行中 + 未开考）；
 - 新增 `deploy/` 容器化部署套件：`docker-compose.yml`、`Dockerfile.api`、`Dockerfile.worker`、`nginx.conf`（同源反代 SPA 与 `/api/` 并阻断 `/internal/`）、`.env.example`；
 - 更新 `Makefile` 增加 `bin/seed`、`seed`、`infra-up`、`infra-down` 目标。
+
+### M5 — 完整测试体系与单机联调内存队列支持 (2026-12-02)
+- `internal/platform/rabbitmq/memory.go` & `cmd/server/main.go`：新增 `MemoryBroker`，在 `EMBED_WORKER=true` 且 `RABBITMQ_URL=memory://` 时支持无外置 MQ 的单机联调；生产与 CI 仍使用真实 RabbitMQ；
+- `internal/submission/policy_test.go`：补全 8 条基本路径（BP-01..BP-08）、多字节 UTF-8 65536/65537 边界、2 秒提交间隔与考试语言白名单单元测试；
+- `internal/identity/handler_test.go`：新增 `httptest` 接口契约测试，覆盖登录态、`/me`（`serverTime`+`csrfToken`）、CSRF 写保护与角色权限拦截；
+- `tests/integration/e2e_integration_test.go`：新增真实 MySQL 8.4 + RabbitMQ 3.13 + API + Worker 全链路端到端集成测试，覆盖 FT-01..FT-10、BR-08/BR-12/BR-14、IT-01（幂等）与 IT-08（重复回报幂等）。

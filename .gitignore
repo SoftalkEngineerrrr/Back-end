@@ -13,4 +13,5 @@ coverage.out
 *.log
 .env
 .env.*
+!.env.example
 secret*

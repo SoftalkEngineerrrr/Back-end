@@ -32,6 +32,11 @@ import (
 
 // RunAPI 组装并启动主应用（公开 REST 服务、受限内部服务、Outbox 投递器与恢复调度器，对应 §4.2、§9.1-9.2）。
 func RunAPI(ctx context.Context, cfg APIConfig, logger *slog.Logger) error {
+	return RunAPIWithPublisher(ctx, cfg, nil, logger)
+}
+
+// RunAPIWithPublisher 允许传入自定义 Publisher（例如单机 EMBED_WORKER=true 的内存队列或测试桩）。
+func RunAPIWithPublisher(ctx context.Context, cfg APIConfig, customPub rabbitmq.Publisher, logger *slog.Logger) error {
 	db, err := mysql.NewDB(ctx, mysql.Config{
 		DSN:             cfg.MySQLDSN,
 		MaxOpenConns:    32,
@@ -43,12 +48,16 @@ func RunAPI(ctx context.Context, cfg APIConfig, logger *slog.Logger) error {
 	}
 	defer db.Close()
 
-	mqClient := rabbitmq.NewClient(rabbitmq.Config{
-		URL:           cfg.RabbitMQURL,
-		QueueName:     cfg.RabbitMQQueue,
-		PrefetchCount: 2,
-	}, logger)
-	defer mqClient.Close()
+	var pub rabbitmq.Publisher = customPub
+	if pub == nil {
+		mqClient := rabbitmq.NewClient(rabbitmq.Config{
+			URL:           cfg.RabbitMQURL,
+			QueueName:     cfg.RabbitMQQueue,
+			PrefetchCount: 2,
+		}, logger)
+		defer mqClient.Close()
+		pub = mqClient
+	}
 
 	artStore, err := artifact.NewLocalFSStore(cfg.ArtifactDir)
 	if err != nil {
@@ -78,7 +87,7 @@ func RunAPI(ctx context.Context, cfg APIConfig, logger *slog.Logger) error {
 	judgeRepo := judgemysql.NewRepository(db)
 	judgeCoord := judge.NewJudgeCoordinator(db, judgeRepo, artStore, valSvc.OnValidationFinished)
 	recoverySvc := judge.NewRecoveryService(db, judgeRepo, auditRepo, valSvc.OnValidationFinished, logger)
-	outboxPub := submission.NewOutboxPublisher(db, subRepo, mqClient, logger)
+	outboxPub := submission.NewOutboxPublisher(db, subRepo, pub, logger)
 
 	// 2. 组装 HTTP 边界处理器
 	authHandler := identity.NewAuthHandler(idSvc, cfg.CookieSecure)
@@ -150,18 +159,27 @@ func RunAPI(ctx context.Context, cfg APIConfig, logger *slog.Logger) error {
 
 // RunWorker 组装并启动独立 Go 评测执行器（对应 §4.2、§9.1-9.2）。
 func RunWorker(ctx context.Context, cfg WorkerConfig, logger *slog.Logger) error {
-	mqClient := rabbitmq.NewClient(rabbitmq.Config{
-		URL:           cfg.RabbitMQURL,
-		QueueName:     cfg.RabbitMQQueue,
-		PrefetchCount: cfg.SlotCount,
-	}, logger)
-	defer mqClient.Close()
+	return RunWorkerWithConsumer(ctx, cfg, nil, logger)
+}
+
+// RunWorkerWithConsumer 允许传入自定义 Consumer（例如单机 EMBED_WORKER=true 的内存队列）。
+func RunWorkerWithConsumer(ctx context.Context, cfg WorkerConfig, customConsumer rabbitmq.Consumer, logger *slog.Logger) error {
+	var cons rabbitmq.Consumer = customConsumer
+	if cons == nil {
+		mqClient := rabbitmq.NewClient(rabbitmq.Config{
+			URL:           cfg.RabbitMQURL,
+			QueueName:     cfg.RabbitMQQueue,
+			PrefetchCount: cfg.SlotCount,
+		}, logger)
+		defer mqClient.Close()
+		cons = mqClient
+	}
 
 	client := worker.NewHTTPJudgeClient(cfg.InternalBaseURL, cfg.ServiceToken, cfg.InternalTimeout)
 	sandbox := worker.NewIsolateSandboxAdapter(0)
 	checker := worker.DefaultOutputChecker{}
 	orchestrator := worker.NewJudgeOrchestrator(cfg.WorkerID, client, sandbox, checker, logger)
-	consumer := worker.NewQueueConsumer(mqClient, orchestrator, cfg.SlotCount, logger)
+	consumer := worker.NewQueueConsumer(cons, orchestrator, cfg.SlotCount, logger)
 
 	logger.Info("judge worker started", "workerId", cfg.WorkerID, "slots", cfg.SlotCount)
 	return consumer.Run(ctx)

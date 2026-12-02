@@ -81,7 +81,7 @@ func (s *IdentityService) Login(ctx context.Context, username, password string) 
 	rawToken := hex.EncodeToString(rawBytes)
 	tokenHash := HashSessionToken(rawToken)
 
-	dbNow, err := mysql.NowUTC(ctx, s.db)
+	dbNow, err := s.ServerNow(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -137,7 +137,7 @@ func (s *IdentityService) ListActiveStudents(ctx context.Context) ([]User, error
 
 // Logout 撤销当前会话（对应 UC-01、§6.1 POST /auth/logout）。
 func (s *IdentityService) Logout(ctx context.Context, rawToken string) error {
-	dbNow, err := mysql.NowUTC(ctx, s.db)
+	dbNow, err := s.ServerNow(ctx)
 	if err != nil {
 		return err
 	}
@@ -149,7 +149,7 @@ func (s *IdentityService) Authenticate(ctx context.Context, rawToken string) (*A
 	if rawToken == "" {
 		return nil, protocol.ErrUnauthorized
 	}
-	dbNow, err := mysql.NowUTC(ctx, s.db)
+	dbNow, err := s.ServerNow(ctx)
 	if err != nil {
 		return nil, err
 	}

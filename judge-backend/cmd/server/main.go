@@ -12,6 +12,7 @@ import (
 
 	"github.com/SoftalkEngineerrrr/Back-end/internal/bootstrap"
 	"github.com/SoftalkEngineerrrr/Back-end/internal/platform/logging"
+	"github.com/SoftalkEngineerrrr/Back-end/internal/platform/rabbitmq"
 )
 
 // main 为统一服务端启动入口：默认运行完整 API 服务（含公开与内部路由、Outbox 投递与恢复循环），
@@ -32,6 +33,13 @@ func main() {
 			workerCfg.ServiceToken = apiCfg.WorkerServiceToken
 		}
 
+		var memBroker *rabbitmq.MemoryBroker
+		if apiCfg.RabbitMQURL == "" || strings.HasPrefix(apiCfg.RabbitMQURL, "memory://") {
+			memBroker = rabbitmq.NewMemoryBroker(256, logger)
+			defer memBroker.Close()
+			logger.Info("using embedded in-memory broker for single-node dev integration")
+		}
+
 		runCtx, cancel := context.WithCancel(ctx)
 		defer cancel()
 
@@ -41,14 +49,26 @@ func main() {
 		wg.Add(2)
 		go func() {
 			defer wg.Done()
-			if err := bootstrap.RunAPI(runCtx, apiCfg, logger); err != nil {
+			var err error
+			if memBroker != nil {
+				err = bootstrap.RunAPIWithPublisher(runCtx, apiCfg, memBroker, logger)
+			} else {
+				err = bootstrap.RunAPI(runCtx, apiCfg, logger)
+			}
+			if err != nil {
 				errCh <- err
 				cancel()
 			}
 		}()
 		go func() {
 			defer wg.Done()
-			if err := bootstrap.RunWorker(runCtx, workerCfg, logger); err != nil {
+			var err error
+			if memBroker != nil {
+				err = bootstrap.RunWorkerWithConsumer(runCtx, workerCfg, memBroker, logger)
+			} else {
+				err = bootstrap.RunWorker(runCtx, workerCfg, logger)
+			}
+			if err != nil {
 				errCh <- err
 				cancel()
 			}
