@@ -14,3 +14,9 @@
 - `internal/problem`：实现公开题库关键词与难度筛选及公开样例内容读取（严格屏蔽隐藏测试点，BR-08）；新增 `GET /teacher/problems`、`GET /teacher/problem-versions/{id}`、`GET /teacher/ready-versions`；测试点上传兼容 JSON 单侧增量与 multipart 双文件；复制版本时同步复用测试点元数据；
 - `internal/exam`：新增 `GET /teacher/papers`、`GET /teacher/papers/{id}`、`GET /teacher/exams`、`GET /teacher/exams/{id}`、`GET /teacher/exams/{id}/publish-check`；对齐 `ExamDetail`、`ExamDraft`、`ExamGradeSummary`、`MyGrade` 与考试题面 DTO；`fullScore` 兼容 JSON 数字与十进制字符串（内部仍以整数分汇总）；
 - `internal/submission` & `internal/judge`：提交列表支持多维筛选，详情返回完整 `SubmissionDetail`（含 `attempts` 与严格 BR-08/BR-12 反馈过滤）；运维任务列表支持 `status` 过滤并返回完整 `JudgeTaskRow`，人工恢复返回 `attemptNo` 与 `status`。
+
+### M3 — 多语言真实评测引擎与资源限制升级 (2026-12-02)
+- `internal/worker/sandbox.go`：扩展支持 `CPP17`、`C11`、`PY3`、`JAVA17` 四语言隔离编译与受限运行；
+- 进程组执行模式：新增独立进程组（`Setpgid`）防子进程泄漏、实时 stdout 截断检测 `OLE`、基于 `syscall.Rusage` 采集真实 CPU/Wall/峰值内存（兼容 Linux KiB 与 macOS Bytes）、POSIX 终止信号提取 `RE`、超时整组强杀 `TLE`；
+- Linux 生产模式：完整实现 `SANDBOX_MODE=isolate` 下的 `isolate --cg --processes=16` 元数据解析路径；
+- `internal/worker/sandbox_test.go`：新增 7 类真实判定（AC/WA/CE/TLE/MLE/RE/OLE）与 4 语言真实编译运行测试，`go test -race` 全部通过。
