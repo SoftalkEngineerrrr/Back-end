@@ -1,0 +1,79 @@
+services:
+  mysql:
+    image: mysql:8.4
+    restart: unless-stopped
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-root}
+      MYSQL_DATABASE: ${MYSQL_DATABASE:-oj_platform}
+      TZ: UTC
+    ports:
+      - "${MYSQL_PORT:-3306}:3306"
+    volumes:
+      - mysql_data:/var/lib/mysql
+      - ../judge-backend/migrations/00001_init_p0_schema.sql:/docker-entrypoint-initdb.d/00001_init_p0_schema.sql:ro
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-uroot", "-p${MYSQL_ROOT_PASSWORD:-root}", "--silent"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  rabbitmq:
+    image: rabbitmq:3.13-management
+    restart: unless-stopped
+    ports:
+      - "${RABBITMQ_PORT:-5672}:5672"
+      - "${RABBITMQ_UI_PORT:-15672}:15672"
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  api:
+    build:
+      context: ../judge-backend
+      dockerfile: ../deploy/Dockerfile.api
+    restart: unless-stopped
+    depends_on:
+      mysql:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    environment:
+      API_PUBLIC_ADDR: ":8080"
+      API_INTERNAL_ADDR: ":8081"
+      MYSQL_DSN: "root:${MYSQL_ROOT_PASSWORD:-root}@tcp(mysql:3306)/${MYSQL_DATABASE:-oj_platform}?parseTime=true&loc=UTC&charset=utf8mb4"
+      RABBITMQ_URL: "amqp://guest:guest@rabbitmq:5672/"
+      RABBITMQ_QUEUE: "judge.submissions"
+      ARTIFACT_DIR: "/var/lib/oj/artifacts"
+      CSRF_SECRET: "${CSRF_SECRET:-dev-csrf-secret-change-in-prod}"
+      WORKER_SERVICE_TOKEN: "${WORKER_SERVICE_TOKEN:-dev-worker-token-change-in-prod}"
+      TRUSTED_ENV_DIGEST: "${TRUSTED_ENV_DIGEST:-gcc-12.2-cpp17-c11-py3-java17}"
+      COOKIE_SECURE: "${COOKIE_SECURE:-false}"
+    ports:
+      - "${API_PORT:-8080}:8080"
+    volumes:
+      - artifact_data:/var/lib/oj/artifacts
+
+  worker:
+    build:
+      context: ../judge-backend
+      dockerfile: ../deploy/Dockerfile.worker
+    restart: unless-stopped
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+      api:
+        condition: service_started
+    environment:
+      WORKER_ID: "worker-docker-1"
+      INTERNAL_API_BASE_URL: "http://api:8081"
+      WORKER_SERVICE_TOKEN: "${WORKER_SERVICE_TOKEN:-dev-worker-token-change-in-prod}"
+      RABBITMQ_URL: "amqp://guest:guest@rabbitmq:5672/"
+      RABBITMQ_QUEUE: "judge.submissions"
+      WORKER_SLOTS: "${WORKER_SLOTS:-2}"
+      SANDBOX_MODE: "${SANDBOX_MODE:-process}"
+
+volumes:
+  mysql_data:
+  artifact_data:

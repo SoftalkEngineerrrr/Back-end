@@ -20,3 +20,8 @@
 - 进程组执行模式：新增独立进程组（`Setpgid`）防子进程泄漏、实时 stdout 截断检测 `OLE`、基于 `syscall.Rusage` 采集真实 CPU/Wall/峰值内存（兼容 Linux KiB 与 macOS Bytes）、POSIX 终止信号提取 `RE`、超时整组强杀 `TLE`；
 - Linux 生产模式：完整实现 `SANDBOX_MODE=isolate` 下的 `isolate --cg --processes=16` 元数据解析路径；
 - `internal/worker/sandbox_test.go`：新增 7 类真实判定（AC/WA/CE/TLE/MLE/RE/OLE）与 4 语言真实编译运行测试，`go test -race` 全部通过。
+
+### M4 — 演示种子数据与 Docker 容器化部署方案 (2026-12-02)
+- 新增 `judge-backend/cmd/seed`：幂等初始化 `admin`/`teacher`/`student`/`student2` 账户（默认密码 `demo1234`）、3 道含真实公开样例与隐藏测试点的自编题、封存试卷与 2 场演示考试（进行中 + 未开考）；
+- 新增 `deploy/` 容器化部署套件：`docker-compose.yml`、`Dockerfile.api`、`Dockerfile.worker`、`nginx.conf`（同源反代 SPA 与 `/api/` 并阻断 `/internal/`）、`.env.example`；
+- 更新 `Makefile` 增加 `bin/seed`、`seed`、`infra-up`、`infra-down` 目标。
