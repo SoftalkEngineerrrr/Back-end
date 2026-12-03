@@ -378,9 +378,3 @@ type ItemScore struct {
 	EarnedScore string `json:"earnedScore"`
 	Passed      bool   `json:"passed"`
 }
-
-type GradeSummaryRow struct {
-	UserID     uint64  `json:"userId,string"`
-	JoinedAt   *string `json:"joinedAt,omitempty"`
-	TotalScore string  `json:"totalScore"`
-}

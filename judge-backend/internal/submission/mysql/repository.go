@@ -68,41 +68,48 @@ func (r *Repository) LockUserAndGuardForSubmit(ctx context.Context, tx *sqlx.Tx,
 // ResolveForSubmit 在同一事务中锁定并解析目标版本、考试成员资格与时间窗口（对应 BR-01、BR-03、§4.8.1）。
 func (r *Repository) ResolveForSubmit(ctx context.Context, tx *sqlx.Tx, userID uint64, cmd submission.SubmitCommand, dbNow time.Time) (*submission.ResolvedContext, error) {
 	if cmd.ExamID == nil {
-		const q = `
-			SELECT p.visibility, p.status AS p_status, p.owner_id, pv.id AS version_id, pv.status AS v_status, pv.content_hash
-			FROM problem p
-			LEFT JOIN problem_version pv ON pv.id = p.current_version_id
-			WHERE p.id = ?
-			FOR UPDATE`
-		var row struct {
-			Visibility  protocol.ProblemVisibility `db:"visibility"`
-			PStatus     protocol.ProblemStatus     `db:"p_status"`
-			OwnerID     uint64                     `db:"owner_id"`
-			VersionID   *uint64                    `db:"version_id"`
-			VStatus     *protocol.VersionStatus    `db:"v_status"`
-			ContentHash *string                    `db:"content_hash"`
-		}
-		if err := tx.GetContext(ctx, &row, q, cmd.ProblemID); err != nil {
-			if errors.Is(err, sql.ErrNoRows) {
-				return &submission.ResolvedContext{HasProblemAccess: false}, nil
-			}
-			return nil, err
-		}
-		hasAccess := row.VersionID != nil && row.VStatus != nil && *row.VStatus == protocol.VersionReady &&
-			row.PStatus == protocol.ProblemActive && (row.Visibility == protocol.VisibilityPublic || row.OwnerID == userID)
-		if !hasAccess || row.ContentHash == nil {
+		return r.resolvePracticeForSubmit(ctx, tx, userID, cmd)
+	}
+	return r.resolveExamForSubmit(ctx, tx, userID, cmd, dbNow)
+}
+
+func (r *Repository) resolvePracticeForSubmit(ctx context.Context, tx *sqlx.Tx, userID uint64, cmd submission.SubmitCommand) (*submission.ResolvedContext, error) {
+	const q = `
+		SELECT p.visibility, p.status AS p_status, p.owner_id, pv.id AS version_id, pv.status AS v_status, pv.content_hash
+		FROM problem p
+		LEFT JOIN problem_version pv ON pv.id = p.current_version_id
+		WHERE p.id = ?
+		FOR UPDATE`
+	var row struct {
+		Visibility  protocol.ProblemVisibility `db:"visibility"`
+		PStatus     protocol.ProblemStatus     `db:"p_status"`
+		OwnerID     uint64                     `db:"owner_id"`
+		VersionID   *uint64                    `db:"version_id"`
+		VStatus     *protocol.VersionStatus    `db:"v_status"`
+		ContentHash *string                    `db:"content_hash"`
+	}
+	if err := tx.GetContext(ctx, &row, q, cmd.ProblemID); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
 			return &submission.ResolvedContext{HasProblemAccess: false}, nil
 		}
-		return &submission.ResolvedContext{
-			ContextType:        protocol.ContextPractice,
-			ProblemVersionID:   *row.VersionID,
-			VersionContentHash: *row.ContentHash,
-			EnvironmentDigest:  r.trustedEnvDigest,
-			AllowedLanguages:   protocol.AllLanguages(),
-			HasProblemAccess:   true,
-		}, nil
+		return nil, err
 	}
+	hasAccess := row.VersionID != nil && row.VStatus != nil && *row.VStatus == protocol.VersionReady &&
+		row.PStatus == protocol.ProblemActive && (row.Visibility == protocol.VisibilityPublic || row.OwnerID == userID)
+	if !hasAccess || row.ContentHash == nil {
+		return &submission.ResolvedContext{HasProblemAccess: false}, nil
+	}
+	return &submission.ResolvedContext{
+		ContextType:        protocol.ContextPractice,
+		ProblemVersionID:   *row.VersionID,
+		VersionContentHash: *row.ContentHash,
+		EnvironmentDigest:  r.trustedEnvDigest,
+		AllowedLanguages:   protocol.AllLanguages(),
+		HasProblemAccess:   true,
+	}, nil
+}
 
+func (r *Repository) resolveExamForSubmit(ctx context.Context, tx *sqlx.Tx, userID uint64, cmd submission.SubmitCommand, dbNow time.Time) (*submission.ResolvedContext, error) {
 	const examQ = `SELECT id, paper_id, state, start_at, end_at, environment_digest, CAST(allowed_languages AS CHAR) AS allowed_languages FROM exam WHERE id = ? FOR UPDATE`
 	var ex struct {
 		ID                uint64             `db:"id"`
@@ -220,6 +227,7 @@ func (r *Repository) SaveWithAttemptAndOutbox(ctx context.Context, tx *sqlx.Tx, 
 	return attemptID, nil
 }
 
+// FindViewDetail 查询单次提交的完整详情、执行尝试历史与活跃尝试的逐点结果。
 func (r *Repository) FindViewDetail(ctx context.Context, submissionID uint64) (*submission.SubmissionViewRecord, error) {
 	const q = `
 		SELECT
@@ -286,7 +294,23 @@ func (r *Repository) FindViewDetail(ctx context.Context, submissionID uint64) (*
 		CompileLog:  row.CompileLog,
 	}
 
-	// 加载所有执行尝试历史（用于页面追踪重试与租约）
+	attempts, err := r.loadAttemptViews(ctx, submissionID)
+	if err != nil {
+		return nil, err
+	}
+	out.Attempts = attempts
+
+	if row.ActiveAttemptID != nil {
+		cases, err := r.loadCaseResultViews(ctx, *row.ActiveAttemptID)
+		if err != nil {
+			return nil, err
+		}
+		out.Cases = cases
+	}
+	return out, nil
+}
+
+func (r *Repository) loadAttemptViews(ctx context.Context, submissionID uint64) ([]submission.AttemptView, error) {
 	const attQ = `
 		SELECT attempt_no, status, phase, worker_id, lease_until, verdict, infra_error_code, started_at, finished_at
 		FROM judge_attempt
@@ -303,54 +327,58 @@ func (r *Repository) FindViewDetail(ctx context.Context, submissionID uint64) (*
 		StartedAt      *time.Time             `db:"started_at"`
 		FinishedAt     *time.Time             `db:"finished_at"`
 	}
-	if err := r.db.SelectContext(ctx, &attRows, attQ, submissionID); err == nil {
-		out.Attempts = make([]submission.AttemptView, 0, len(attRows))
-		for _, a := range attRows {
-			out.Attempts = append(out.Attempts, submission.AttemptView{
-				AttemptNo:      a.AttemptNo,
-				Status:         a.Status,
-				Phase:          a.Phase,
-				WorkerID:       a.WorkerID,
-				LeaseUntil:     a.LeaseUntil,
-				Verdict:        a.Verdict,
-				InfraErrorCode: a.InfraErrorCode,
-				StartedAt:      a.StartedAt,
-				FinishedAt:     a.FinishedAt,
-			})
-		}
+	if err := r.db.SelectContext(ctx, &attRows, attQ, submissionID); err != nil {
+		return nil, err
 	}
+	out := make([]submission.AttemptView, 0, len(attRows))
+	for _, a := range attRows {
+		out = append(out, submission.AttemptView{
+			AttemptNo:      a.AttemptNo,
+			Status:         a.Status,
+			Phase:          a.Phase,
+			WorkerID:       a.WorkerID,
+			LeaseUntil:     a.LeaseUntil,
+			Verdict:        a.Verdict,
+			InfraErrorCode: a.InfraErrorCode,
+			StartedAt:      a.StartedAt,
+			FinishedAt:     a.FinishedAt,
+		})
+	}
+	return out, nil
+}
 
-	if row.ActiveAttemptID != nil {
-		const caseQ = `
-			SELECT tc.ordinal, tc.is_sample, tc.expected_key, cr.verdict, cr.cpu_ms, cr.wall_ms, cr.memory_kb, cr.sample_output_preview
-			FROM case_result cr
-			JOIN test_case tc ON tc.id = cr.test_case_id
-			WHERE cr.judge_attempt_id = ?
-			ORDER BY tc.ordinal ASC`
-		var cases []struct {
-			Ordinal             uint16           `db:"ordinal"`
-			IsSample            bool             `db:"is_sample"`
-			ExpectedKey         string           `db:"expected_key"`
-			Verdict             protocol.Verdict `db:"verdict"`
-			CPUMS               uint32           `db:"cpu_ms"`
-			WallMS              uint32           `db:"wall_ms"`
-			MemoryKB            uint32           `db:"memory_kb"`
-			SampleOutputPreview *string          `db:"sample_output_preview"`
-		}
-		if err := r.db.SelectContext(ctx, &cases, caseQ, *row.ActiveAttemptID); err == nil {
-			for _, c := range cases {
-				out.Cases = append(out.Cases, submission.CaseResultView{
-					Ordinal:      c.Ordinal,
-					IsSample:     c.IsSample,
-					Verdict:      c.Verdict,
-					CPUMS:        c.CPUMS,
-					WallMS:       c.WallMS,
-					MemoryKB:     c.MemoryKB,
-					ActualOutput: c.SampleOutputPreview,
-					ExpectedKey:  c.ExpectedKey,
-				})
-			}
-		}
+func (r *Repository) loadCaseResultViews(ctx context.Context, activeAttemptID uint64) ([]submission.CaseResultView, error) {
+	const caseQ = `
+		SELECT tc.ordinal, tc.is_sample, tc.expected_key, cr.verdict, cr.cpu_ms, cr.wall_ms, cr.memory_kb, cr.sample_output_preview
+		FROM case_result cr
+		JOIN test_case tc ON tc.id = cr.test_case_id
+		WHERE cr.judge_attempt_id = ?
+		ORDER BY tc.ordinal ASC`
+	var cases []struct {
+		Ordinal             uint16           `db:"ordinal"`
+		IsSample            bool             `db:"is_sample"`
+		ExpectedKey         string           `db:"expected_key"`
+		Verdict             protocol.Verdict `db:"verdict"`
+		CPUMS               uint32           `db:"cpu_ms"`
+		WallMS              uint32           `db:"wall_ms"`
+		MemoryKB            uint32           `db:"memory_kb"`
+		SampleOutputPreview *string          `db:"sample_output_preview"`
+	}
+	if err := r.db.SelectContext(ctx, &cases, caseQ, activeAttemptID); err != nil {
+		return nil, err
+	}
+	out := make([]submission.CaseResultView, 0, len(cases))
+	for _, c := range cases {
+		out = append(out, submission.CaseResultView{
+			Ordinal:      c.Ordinal,
+			IsSample:     c.IsSample,
+			Verdict:      c.Verdict,
+			CPUMS:        c.CPUMS,
+			WallMS:       c.WallMS,
+			MemoryKB:     c.MemoryKB,
+			ActualOutput: c.SampleOutputPreview,
+			ExpectedKey:  c.ExpectedKey,
+		})
 	}
 	return out, nil
 }

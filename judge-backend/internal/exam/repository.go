@@ -24,7 +24,6 @@ type ExamRepository interface {
 	CreateExam(ctx context.Context, tx *sqlx.Tx, e *Exam) (uint64, error)
 	FindExamByID(ctx context.Context, examID uint64) (*Exam, error)
 	LockExamByID(ctx context.Context, tx *sqlx.Tx, examID uint64) (*Exam, error)
-	ListExamsForUser(ctx context.Context, userID uint64, role protocol.UserRole) ([]Exam, error)
 	ListExamSummariesForUser(ctx context.Context, userID uint64, role protocol.UserRole, teacherOnly bool, dbNow time.Time, page, size int) ([]ExamSummaryDTO, int64, error)
 	FindExamMeta(ctx context.Context, examID uint64) (paperTitle string, ownerName string, memberCount int, err error)
 	ListExamMembers(ctx context.Context, ext sqlx.QueryerContext, examID uint64) ([]ExamMemberDTO, error)

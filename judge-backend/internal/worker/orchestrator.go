@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -15,7 +16,11 @@ import (
 	"github.com/SoftalkEngineerrrr/Back-end/internal/protocol"
 )
 
-const attemptWatchdogTimeout = 90 * time.Second // 单次尝试总 wall watchdog 为 90 秒（§4.8.5）
+const (
+	attemptWatchdogTimeout = 90 * time.Second // 单次尝试总 wall watchdog 为 90 秒（§4.8.5）
+	heartbeatInterval      = 5 * time.Second  // 租约续期心跳周期（§4.2、S02）
+	samplePreviewMaxBytes  = 4096             // 公开样例输出预览截断上限（字节）
+)
 
 // JudgeOrchestrator 编排单次评测的领取、心跳、数据校验、隔离编译、逐点运行与结果回报（对应 A02、S02、D02）。
 type JudgeOrchestrator struct {
@@ -37,7 +42,7 @@ func NewJudgeOrchestrator(workerID string, client JudgeClient, sandbox SandboxAd
 	}
 }
 
-// Judge 执行 A02 完整流程：领取 -> 心跳续约 -> 编译 -> 逐点运行与比对 -> 回报 -> defer 清理临时目录与进程树。
+// Judge 执行 A02 完整流程：领取 -> 心跳续约 -> 下载校验 -> 编译 -> 逐点运行与比对 -> 回报 -> defer 清理临时目录。
 func (o *JudgeOrchestrator) Judge(parentCtx context.Context, task protocol.OutboxMessage) error {
 	ctx, cancel := context.WithTimeout(parentCtx, attemptWatchdogTimeout)
 	defer cancel()
@@ -51,23 +56,48 @@ func (o *JudgeOrchestrator) Judge(parentCtx context.Context, task protocol.Outbo
 
 	workDir, err := os.MkdirTemp("", "judge-"+claimed.AttemptID+"-*")
 	if err != nil {
-		_ = o.client.ReportInfraFailure(ctx, claimed.AttemptID, protocol.InfraFailureRequest{
-			LeaseToken:     claimed.LeaseToken,
-			InfraErrorCode: "WORKDIR_CREATE_FAILED",
-			Phase:          protocol.PhasePreparing,
-			Message:        err.Error(),
-		})
+		o.reportInfra(ctx, claimed, protocol.PhasePreparing, "WORKDIR_CREATE_FAILED", err.Error())
 		return err
 	}
 	defer func() {
-		_ = os.RemoveAll(workDir)
+		if rmErr := os.RemoveAll(workDir); rmErr != nil {
+			o.logger.Warn("cleanup workDir failed", "workDir", workDir, "error", rmErr)
+		}
 	}()
 
-	// 独立监督 goroutine 每 5 秒发送心跳，租约失效或任务结束立即取消主上下文（§4.2、S02）
+	hbDone := o.startHeartbeat(ctx, cancel, claimed)
+	defer func() {
+		cancel()
+		<-hbDone
+	}()
+
+	caseDir := filepath.Join(workDir, "cases")
+	if err := o.prepareCases(ctx, claimed, caseDir); err != nil {
+		return err
+	}
+
+	compRes, err := o.compileSubmission(ctx, claimed, workDir)
+	if err != nil {
+		return err
+	}
+	if !compRes.Succeeded {
+		return o.submitFinalReport(ctx, claimed, protocol.VerdictCE, &compRes.CompileLog, nil)
+	}
+
+	finalVerdict, results, err := o.executeTestCases(ctx, claimed, workDir, caseDir, compRes.BinaryPath)
+	if err != nil {
+		return err
+	}
+
+	o.updatePhaseBestEffort(ctx, claimed, protocol.PhaseReporting)
+	return o.submitFinalReport(ctx, claimed, finalVerdict, &compRes.CompileLog, results)
+}
+
+func (o *JudgeOrchestrator) startHeartbeat(ctx context.Context, cancel context.CancelFunc, claimed *protocol.ClaimResponse) <-chan struct{} {
 	hbDone := make(chan struct{})
 	go func() {
 		defer close(hbDone)
-		ticker := time.NewTicker(5 * time.Second)
+		ticker := time.NewTicker(heartbeatInterval)
 		defer ticker.Stop()
 		for {
 			select {
@@ -82,13 +112,10 @@ func (o *JudgeOrchestrator) Judge(parentCtx context.Context, task protocol.Outbo
 			}
 		}
 	}()
-	defer func() {
-		cancel()
-		<-hbDone
-	}()
+	return hbDone
+}
 
-	// 1. 准备并校验测试点 SHA-256（§4.8.4、A02）
-	caseDir := filepath.Join(workDir, "cases")
+func (o *JudgeOrchestrator) prepareCases(ctx context.Context, claimed *protocol.ClaimResponse, caseDir string) error {
 	if err := os.MkdirAll(caseDir, 0o700); err != nil {
 		o.reportInfra(ctx, claimed, protocol.PhasePreparing, "CASEDIR_CREATE_FAILED", err.Error())
 		return err
@@ -108,85 +135,117 @@ func (o *JudgeOrchestrator) Judge(parentCtx context.Context, task protocol.Outbo
 			return err
 		}
 	}
+	return nil
+}
 
-	// 2. 隔离编译（§4.8.4、A02）
-	_ = o.client.UpdatePhase(ctx, claimed.AttemptID, claimed.LeaseToken, protocol.PhaseCompiling)
+func (o *JudgeOrchestrator) compileSubmission(ctx context.Context, claimed *protocol.ClaimResponse, workDir string) (*CompileResult, error) {
+	o.updatePhaseBestEffort(ctx, claimed, protocol.PhaseCompiling)
 	compileDir := filepath.Join(workDir, "compile")
-	_ = os.MkdirAll(compileDir, 0o700)
+	if err := os.MkdirAll(compileDir, 0o700); err != nil {
+		o.reportInfra(ctx, claimed, protocol.PhaseCompiling, "COMPILE_DIR_CREATE_FAILED", err.Error())
+		return nil, err
+	}
 	compRes, err := o.sandbox.Compile(ctx, compileDir, claimed.Language, claimed.SourceCode, claimed.EnvironmentDigest)
 	if err != nil || (compRes != nil && compRes.InfraFailure) {
 		code := "COMPILE_INFRA_ERROR"
 		if compRes != nil && compRes.InfraCode != "" {
 			code = compRes.InfraCode
 		}
-		o.reportInfra(ctx, claimed, protocol.PhaseCompiling, code, fmt.Sprintf("%v", err))
-		return err
+		if err == nil {
+			err = errors.New(code)
+		}
+		o.reportInfra(ctx, claimed, protocol.PhaseCompiling, code, err.Error())
+		return nil, err
 	}
-	if !compRes.Succeeded {
-		return o.submitFinalReport(ctx, claimed, protocol.VerdictCE, &compRes.CompileLog, nil)
-	}
+	return compRes, nil
+}
 
-	// 3. 按 ordinal 顺序逐点执行，首个非 AC 立即结束（对应 §4.8.4、A02）
-	_ = o.client.UpdatePhase(ctx, claimed.AttemptID, claimed.LeaseToken, protocol.PhaseRunning)
+func (o *JudgeOrchestrator) executeTestCases(
+	ctx context.Context,
+	claimed *protocol.ClaimResponse,
+	workDir, caseDir, binaryPath string,
+) (protocol.Verdict, []protocol.CaseResultReport, error) {
+	o.updatePhaseBestEffort(ctx, claimed, protocol.PhaseRunning)
 	finalVerdict := protocol.VerdictAC
 	results := make([]protocol.CaseResultReport, 0, len(claimed.TestCases))
 
 	for _, tc := range claimed.TestCases {
 		if ctx.Err() != nil {
-			return ctx.Err()
+			return "", nil, ctx.Err()
 		}
-		runDir := filepath.Join(workDir, "run-"+tc.TestCaseID)
-		_ = os.MkdirAll(runDir, 0o700)
-		inPath := filepath.Join(caseDir, tc.TestCaseID+".in")
-		expPath := filepath.Join(caseDir, tc.TestCaseID+".out")
-
-		runRes, err := o.sandbox.Run(ctx, runDir, compRes.BinaryPath, inPath, claimed.Limits)
-		if err != nil || (runRes != nil && runRes.InfraFailure) {
-			code := "SANDBOX_RUN_ERROR"
-			if runRes != nil && runRes.InfraCode != "" {
-				code = runRes.InfraCode
-			}
-			o.reportInfra(ctx, claimed, protocol.PhaseRunning, code, fmt.Sprintf("%v", err))
-			return err
+		report, err := o.runSingleCase(ctx, claimed, workDir, caseDir, binaryPath, tc)
+		if err != nil {
+			return "", nil, err
 		}
-
-		// 统一优先级判定：基础设施错误 -> MLE -> OLE -> TLE -> RE -> 输出比较（§4.8.4）
-		verdict := classifyRunVerdict(runRes)
-		if verdict == protocol.VerdictAC {
-			ok, cmpErr := o.compareFiles(runRes.OutputPath, expPath, claimed.CheckerType)
-			if cmpErr != nil {
-				o.reportInfra(ctx, claimed, protocol.PhaseRunning, "CHECKER_ERROR", cmpErr.Error())
-				return cmpErr
-			}
-			if !ok {
-				verdict = protocol.VerdictWA
-			}
-		}
-
-		var preview *string
-		if tc.IsSample && runRes.OutputPath != "" {
-			preview = readPreview(runRes.OutputPath, 4096)
-		}
-		results = append(results, protocol.CaseResultReport{
-			TestCaseID:          tc.TestCaseID,
-			Verdict:             verdict,
-			CPUMS:               runRes.CPUMS,
-			WallMS:              runRes.WallMS,
-			MemoryKB:            runRes.MemoryKB,
-			ExitCode:            &runRes.ExitCode,
-			TermSignal:          runRes.TermSignal,
-			SampleOutputPreview: preview,
-		})
-
-		if verdict != protocol.VerdictAC {
-			finalVerdict = verdict
+		results = append(results, report)
+		if report.Verdict != protocol.VerdictAC {
+			finalVerdict = report.Verdict
 			break
 		}
 	}
+	return finalVerdict, results, nil
+}
 
-	// 4. 结构化回报（§4.8.4、A02）
-	_ = o.client.UpdatePhase(ctx, claimed.AttemptID, claimed.LeaseToken, protocol.PhaseReporting)
-	return o.submitFinalReport(ctx, claimed, finalVerdict, &compRes.CompileLog, results)
+func (o *JudgeOrchestrator) runSingleCase(
+	ctx context.Context,
+	claimed *protocol.ClaimResponse,
+	workDir, caseDir, binaryPath string,
+	tc protocol.TestCaseMeta,
+) (protocol.CaseResultReport, error) {
+	runDir := filepath.Join(workDir, "run-"+tc.TestCaseID)
+	if err := os.MkdirAll(runDir, 0o700); err != nil {
+		o.reportInfra(ctx, claimed, protocol.PhaseRunning, "RUNDIR_CREATE_FAILED", err.Error())
+		return protocol.CaseResultReport{}, err
+	}
+	inPath := filepath.Join(caseDir, tc.TestCaseID+".in")
+	expPath := filepath.Join(caseDir, tc.TestCaseID+".out")
+
+	runRes, err := o.sandbox.Run(ctx, runDir, binaryPath, inPath, claimed.Limits)
+	if err != nil || (runRes != nil && runRes.InfraFailure) {
+		code := "SANDBOX_RUN_ERROR"
+		if runRes != nil && runRes.InfraCode != "" {
+			code = runRes.InfraCode
+		}
+		if err == nil {
+			err = errors.New(code)
+		}
+		o.reportInfra(ctx, claimed, protocol.PhaseRunning, code, err.Error())
+		return protocol.CaseResultReport{}, err
+	}
+
+	// 统一优先级判定：基础设施错误 -> MLE -> OLE -> TLE -> RE -> 输出比较（§4.8.4）
+	verdict := classifyRunVerdict(runRes)
+	if verdict == protocol.VerdictAC {
+		ok, cmpErr := o.compareFiles(runRes.OutputPath, expPath, claimed.CheckerType)
+		if cmpErr != nil {
+			o.reportInfra(ctx, claimed, protocol.PhaseRunning, "CHECKER_ERROR", cmpErr.Error())
+			return protocol.CaseResultReport{}, cmpErr
+		}
+		if !ok {
+			verdict = protocol.VerdictWA
+		}
+	}
+
+	var preview *string
+	if tc.IsSample && runRes.OutputPath != "" {
+		preview = readPreview(runRes.OutputPath, samplePreviewMaxBytes)
+	}
+	return protocol.CaseResultReport{
+		TestCaseID:          tc.TestCaseID,
+		Verdict:             verdict,
+		CPUMS:               runRes.CPUMS,
+		WallMS:              runRes.WallMS,
+		MemoryKB:            runRes.MemoryKB,
+		ExitCode:            &runRes.ExitCode,
+		TermSignal:          runRes.TermSignal,
+		SampleOutputPreview: preview,
+	}, nil
+}
+
+func (o *JudgeOrchestrator) updatePhaseBestEffort(ctx context.Context, claimed *protocol.ClaimResponse, phase protocol.JudgePhase) {
+	if err := o.client.UpdatePhase(ctx, claimed.AttemptID, claimed.LeaseToken, phase); err != nil {
+		o.logger.Warn("update phase failed", "attemptId", claimed.AttemptID, "phase", phase, "error", err)
+	}
 }
 
 func (o *JudgeOrchestrator) downloadAndVerify(ctx context.Context, attemptID, caseID string, kind protocol.ArtifactKind, token, dstPath, expectedHash string) error {
@@ -226,10 +285,13 @@ func (o *JudgeOrchestrator) submitFinalReport(ctx context.Context, claimed *prot
 		Verdict protocol.Verdict            `json:"verdict"`
 		Cases   []protocol.CaseResultReport `json:"cases"`
 	}{Verdict: verdict, Cases: cases}
-	raw, _ := json.Marshal(payload)
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return fmt.Errorf("marshal report payload: %w", err)
+	}
 	sum := sha256.Sum256(raw)
 
-	_, err := o.client.ReportResult(ctx, claimed.AttemptID, protocol.ResultReportRequest{
+	_, err = o.client.ReportResult(ctx, claimed.AttemptID, protocol.ResultReportRequest{
 		LeaseToken:  claimed.LeaseToken,
 		Verdict:     verdict,
 		CompileLog:  compileLog,
@@ -243,12 +305,14 @@ func (o *JudgeOrchestrator) reportInfra(ctx context.Context, claimed *protocol.C
 	if len(msg) > 512 {
 		msg = msg[:512]
 	}
-	_ = o.client.ReportInfraFailure(ctx, claimed.AttemptID, protocol.InfraFailureRequest{
+	if err := o.client.ReportInfraFailure(ctx, claimed.AttemptID, protocol.InfraFailureRequest{
 		LeaseToken:     claimed.LeaseToken,
 		InfraErrorCode: code,
 		Phase:          phase,
 		Message:        msg,
-	})
+	}); err != nil {
+		o.logger.Warn("report infra failure failed", "attemptId", claimed.AttemptID, "code", code, "error", err)
+	}
 }
 
 func classifyRunVerdict(res *RunResult) protocol.Verdict {

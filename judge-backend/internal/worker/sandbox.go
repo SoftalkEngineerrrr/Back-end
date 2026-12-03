@@ -142,6 +142,7 @@ const (
 	prefixJava     = "java:"
 )
 
+// Compile 按语言编译源码并返回可执行产物引用及脱敏后的编译日志（截断至 64 KiB）。
 func (a *IsolateSandboxAdapter) Compile(ctx context.Context, workDir string, language protocol.Language, sourceCode string, _ string) (*CompileResult, error) {
 	if !protocol.IsSupportedLanguage(language) {
 		return &CompileResult{InfraFailure: true, InfraCode: "UNSUPPORTED_LANGUAGE"}, nil
@@ -237,6 +238,7 @@ func (w *limitedFileWriter) Write(p []byte) (int, error) {
 	return n, err
 }
 
+// Run 在受限沙箱中执行单个测试点并采集 CPU、Wall、峰值内存及退出状态。
 func (a *IsolateSandboxAdapter) Run(ctx context.Context, workDir string, binaryPath string, inputPath string, limits protocol.ExecutionLimits) (*RunResult, error) {
 	if a.mode == "isolate" && runtime.GOOS == "linux" {
 		if _, err := exec.LookPath("isolate"); err == nil && !strings.HasPrefix(binaryPath, prefixPython) && !strings.HasPrefix(binaryPath, prefixJava) {
@@ -260,6 +262,56 @@ func (a *IsolateSandboxAdapter) runWithProcessGroup(ctx context.Context, workDir
 	}
 	defer outFile.Close()
 
+	runCtx, cancel := context.WithTimeout(ctx, computeWallLimit(limits))
+	defer cancel()
+
+	cmd := buildRunCommand(workDir, binaryPath, limits)
+	cmd.Stdin = inFile
+
+	execID := fmt.Sprintf("exec-%d", a.seq.Add(1))
+	killGroup := newProcessGroupKiller(cmd)
+
+	limWriter := &limitedFileWriter{
+		f:        outFile,
+		limit:    resolveOutputLimit(limits),
+		onExceed: killGroup,
+	}
+	cmd.Stdout = limWriter
+	// stderr 也受限丢弃/截断，防止通过 stderr 绕过输出限制
+	cmd.Stderr = io.Discard
+
+	start := time.Now()
+	if err := cmd.Start(); err != nil {
+		if errors.Is(err, exec.ErrNotFound) {
+			return &RunResult{InfraFailure: true, InfraCode: "RUNTIME_UNAVAILABLE"}, err
+		}
+		return &RunResult{InfraFailure: true, InfraCode: "SANDBOX_EXEC_ERROR"}, err
+	}
+
+	a.trackActivePID(execID, cmd.Process.Pid)
+	defer func() {
+		a.untrackActivePID(execID)
+		killGroup()
+	}()
+
+	waitErr, timedOut := waitCommandWithContext(runCtx, cmd, killGroup)
+	wallMS := uint32(time.Since(start).Milliseconds())
+	cpuMS, memKB := extractResourceUsage(cmd.ProcessState)
+
+	res := &RunResult{
+		ExecutionID: execID,
+		OutputPath:  outPath,
+		CPUMS:       cpuMS,
+		WallMS:      wallMS,
+		MemoryKB:    memKB,
+		HitOLE:      limWriter.exceeded.Load(),
+		HitMLE:      limits.MemoryLimitKB > 0 && memKB > limits.MemoryLimitKB,
+		HitTLE:      timedOut || (limits.TimeLimitMS > 0 && cpuMS > limits.TimeLimitMS) || (limits.WallLimitMS > 0 && wallMS > limits.WallLimitMS),
+	}
+	return populateRunExitStatus(res, waitErr)
+}
+
+func computeWallLimit(limits protocol.ExecutionLimits) time.Duration {
 	wallLimit := time.Duration(limits.WallLimitMS) * time.Millisecond
 	if wallLimit <= 0 {
 		wallLimit = 3 * time.Second
@@ -270,9 +322,17 @@ func (a *IsolateSandboxAdapter) runWithProcessGroup(ctx context.Context, workDir
 			wallLimit = minWall
 		}
 	}
-	runCtx, cancel := context.WithTimeout(ctx, wallLimit)
-	defer cancel()
+	return wallLimit
+}
 
+func resolveOutputLimit(limits protocol.ExecutionLimits) int64 {
+	if limits.OutputLimitBytes > 0 {
+		return int64(limits.OutputLimitBytes)
+	}
+	return 1024 * 1024
+}
+
+func buildRunCommand(workDir, binaryPath string, limits protocol.ExecutionLimits) *exec.Cmd {
 	var cmd *exec.Cmd
 	switch {
 	case strings.HasPrefix(binaryPath, prefixPython):
@@ -288,116 +348,88 @@ func (a *IsolateSandboxAdapter) runWithProcessGroup(ctx context.Context, workDir
 	default:
 		cmd = exec.Command(binaryPath)
 	}
-
 	cmd.Dir = workDir
-	cmd.Stdin = inFile
 	cmd.Env = []string{"PATH=/usr/bin:/bin:/usr/local/bin", "LANG=C.UTF-8"}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	return cmd
+}
 
-	execID := fmt.Sprintf("exec-%d", a.seq.Add(1))
+func newProcessGroupKiller(cmd *exec.Cmd) func() {
 	var killOnce sync.Once
-	killGroup := func() {
+	return func() {
 		killOnce.Do(func() {
 			if cmd.Process != nil && cmd.Process.Pid > 0 {
+				// 进程可能已退出，ESRCH 可安全忽略。
 				_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 			}
 		})
 	}
+}
 
-	outLimit := int64(limits.OutputLimitBytes)
-	if outLimit <= 0 {
-		outLimit = 1024 * 1024
-	}
-	limWriter := &limitedFileWriter{
-		f:        outFile,
-		limit:    outLimit,
-		onExceed: killGroup,
-	}
-	cmd.Stdout = limWriter
-	// stderr 也受限丢弃/截断，防止通过 stderr 绕过输出限制
-	cmd.Stderr = io.Discard
-
-	start := time.Now()
-	if err := cmd.Start(); err != nil {
-		if errors.Is(err, exec.ErrNotFound) {
-			return &RunResult{InfraFailure: true, InfraCode: "RUNTIME_UNAVAILABLE"}, err
-		}
-		return &RunResult{InfraFailure: true, InfraCode: "SANDBOX_EXEC_ERROR"}, err
-	}
-
-	pid := cmd.Process.Pid
+func (a *IsolateSandboxAdapter) trackActivePID(execID string, pid int) {
 	a.activeMu.Lock()
 	a.activePID[execID] = pid
 	a.activeMu.Unlock()
-	defer func() {
-		a.activeMu.Lock()
-		delete(a.activePID, execID)
-		a.activeMu.Unlock()
-		killGroup()
-	}()
+}
 
+func (a *IsolateSandboxAdapter) untrackActivePID(execID string) {
+	a.activeMu.Lock()
+	delete(a.activePID, execID)
+	a.activeMu.Unlock()
+}
+
+func waitCommandWithContext(runCtx context.Context, cmd *exec.Cmd, killGroup func()) (error, bool) {
 	waitDone := make(chan error, 1)
 	go func() {
 		waitDone <- cmd.Wait()
 	}()
-
-	var waitErr error
-	var timedOut bool
 	select {
-	case waitErr = <-waitDone:
+	case waitErr := <-waitDone:
+		return waitErr, false
 	case <-runCtx.Done():
-		timedOut = true
 		killGroup()
-		waitErr = <-waitDone
+		return <-waitDone, true
 	}
+}
 
-	wallMS := uint32(time.Since(start).Milliseconds())
-	var cpuMS uint32
-	var memKB uint32
-	if cmd.ProcessState != nil {
-		if ru, ok := cmd.ProcessState.SysUsage().(*syscall.Rusage); ok && ru != nil {
-			userMS := ru.Utime.Sec*1000 + int64(ru.Utime.Usec)/1000
-			sysMS := ru.Stime.Sec*1000 + int64(ru.Stime.Usec)/1000
-			if userMS+sysMS > 0 {
-				cpuMS = uint32(userMS + sysMS)
-			}
-			if runtime.GOOS == "darwin" {
-				memKB = uint32(ru.Maxrss / 1024)
-			} else {
-				memKB = uint32(ru.Maxrss)
-			}
+func extractResourceUsage(ps *os.ProcessState) (cpuMS, memKB uint32) {
+	if ps == nil {
+		return 0, 0
+	}
+	ru, ok := ps.SysUsage().(*syscall.Rusage)
+	if !ok || ru == nil {
+		return 0, 0
+	}
+	userMS := ru.Utime.Sec*1000 + int64(ru.Utime.Usec)/1000
+	sysMS := ru.Stime.Sec*1000 + int64(ru.Stime.Usec)/1000
+	if userMS+sysMS > 0 {
+		cpuMS = uint32(userMS + sysMS)
+	}
+	if runtime.GOOS == "darwin" {
+		memKB = uint32(ru.Maxrss / 1024)
+	} else {
+		memKB = uint32(ru.Maxrss)
+	}
+	return cpuMS, memKB
+}
+
+func populateRunExitStatus(res *RunResult, waitErr error) (*RunResult, error) {
+	if waitErr == nil {
+		return res, nil
+	}
+	var exitErr *exec.ExitError
+	if errors.As(waitErr, &exitErr) {
+		if ws, ok := exitErr.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
+			sig := uint16(ws.Signal())
+			res.TermSignal = &sig
+			res.ExitCode = 128 + int(sig)
+		} else {
+			res.ExitCode = exitErr.ExitCode()
 		}
+		return res, nil
 	}
-
-	res := &RunResult{
-		ExecutionID: execID,
-		OutputPath:  outPath,
-		CPUMS:       cpuMS,
-		WallMS:      wallMS,
-		MemoryKB:    memKB,
-		HitOLE:      limWriter.exceeded.Load(),
-	}
-
-	if limits.MemoryLimitKB > 0 && memKB > limits.MemoryLimitKB {
-		res.HitMLE = true
-	}
-	if timedOut || (limits.TimeLimitMS > 0 && cpuMS > limits.TimeLimitMS) || (limits.WallLimitMS > 0 && wallMS > limits.WallLimitMS) {
-		res.HitTLE = true
-	}
-
-	if waitErr != nil {
-		var exitErr *exec.ExitError
-		if errors.As(waitErr, &exitErr) {
-			if ws, ok := exitErr.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
-				sig := uint16(ws.Signal())
-				res.TermSignal = &sig
-				res.ExitCode = 128 + int(sig)
-			} else {
-				res.ExitCode = exitErr.ExitCode()
-			}
-		} else if !res.HitTLE && !res.HitOLE && !res.HitMLE {
-			return &RunResult{InfraFailure: true, InfraCode: "SANDBOX_WAIT_ERROR"}, waitErr
-		}
+	if !res.HitTLE && !res.HitOLE && !res.HitMLE {
+		return &RunResult{InfraFailure: true, InfraCode: "SANDBOX_WAIT_ERROR"}, waitErr
 	}
 	return res, nil
 }
@@ -498,6 +530,7 @@ func parseIsolateMeta(path string) map[string]string {
 	return out
 }
 
+// Terminate 按 executionID 向对应活跃进程组发送 SIGKILL 强制终止执行。
 func (a *IsolateSandboxAdapter) Terminate(_ context.Context, executionID string) error {
 	a.activeMu.Lock()
 	pid, ok := a.activePID[executionID]

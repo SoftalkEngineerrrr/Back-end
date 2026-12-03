@@ -232,18 +232,6 @@ func (r *Repository) LockExamByID(ctx context.Context, tx *sqlx.Tx, examID uint6
 	return &e, nil
 }
 
-func (r *Repository) ListExamsForUser(ctx context.Context, userID uint64, role protocol.UserRole) ([]exam.Exam, error) {
-	const q = `
-		SELECT DISTINCT e.id, e.owner_id, e.paper_id, e.title, e.state, e.start_at, e.end_at, e.environment_digest, e.allowed_languages, e.feedback_policy, e.grades_published_at, e.created_at
-		FROM exam e
-		LEFT JOIN exam_member m ON m.exam_id = e.id AND m.user_id = ?
-		WHERE e.owner_id = ? OR m.user_id IS NOT NULL
-		ORDER BY e.start_at DESC`
-	var items []exam.Exam
-	err := r.db.SelectContext(ctx, &items, q, userID, userID)
-	return items, err
-}
-
 func (r *Repository) ListExamSummariesForUser(ctx context.Context, userID uint64, role protocol.UserRole, teacherOnly bool, dbNow time.Time, page, size int) ([]exam.ExamSummaryDTO, int64, error) {
 	where := "WHERE (e.owner_id = ? OR (m.user_id IS NOT NULL AND e.state <> 'DRAFT'))"
 	args := []any{userID, userID}
