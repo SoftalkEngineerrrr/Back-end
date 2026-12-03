@@ -30,15 +30,8 @@ type Session struct {
 	CreatedAt time.Time  `db:"created_at"`
 }
 
-// AuthPrincipal 表示经服务端会话鉴权后的当前请求主体（§4.2 Go 应用边界）。
-type AuthPrincipal struct {
-	UserID      uint64
-	Username    string
-	DisplayName string
-	Role        protocol.UserRole
-	SessionID   uint64
-	TokenHash   string
-}
+// AuthPrincipal 为 protocol.Principal 的兼容类型别名，表示经服务端会话鉴权后的当前请求主体（§4.2 Go 应用边界）。
+type AuthPrincipal = protocol.Principal
 
 // NormalizeUsername 对登录名做归一化处理以保证唯一性（§5.1、§5.3.1）。
 func NormalizeUsername(raw string) string {

@@ -8,6 +8,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 
+	"github.com/SoftalkEngineerrrr/Back-end/internal/httpx"
 	"github.com/SoftalkEngineerrrr/Back-end/internal/platform/logging"
 	"github.com/SoftalkEngineerrrr/Back-end/internal/protocol"
 )
@@ -16,7 +17,6 @@ const (
 	SessionCookieName = "oj_session"
 	CSRFCookieName    = "csrf_token"
 	CSRFHeaderName    = "X-CSRF-Token"
-	principalCtxKey   = "authPrincipal"
 )
 
 // AuthHandler 处理登录、登出与当前用户信息（对应 §4.7、§6.1）。
@@ -57,12 +57,12 @@ func toUserSummaryDTO(u *User) userSummaryDTO {
 func (h *AuthHandler) Login(c *gin.Context) {
 	var req loginRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
-		RespondError(c, protocol.NewAppError(http.StatusUnprocessableEntity, "VALIDATION_ERROR", "invalid login payload", err))
+		httpx.RespondError(c, protocol.NewAppError(http.StatusUnprocessableEntity, "VALIDATION_ERROR", "invalid login payload", err))
 		return
 	}
 	res, err := h.svc.Login(c.Request.Context(), req.Username, req.Password)
 	if err != nil {
-		RespondError(c, err)
+		httpx.RespondError(c, err)
 		return
 	}
 	maxAge := int(h.svc.sessionTTL.Seconds())
@@ -79,6 +79,7 @@ func (h *AuthHandler) Login(c *gin.Context) {
 // Logout 处理 POST /api/v1/auth/logout。
 func (h *AuthHandler) Logout(c *gin.Context) {
 	if raw, err := c.Cookie(SessionCookieName); err == nil && raw != "" {
+		// 会话撤销失败仍清理浏览器 Cookie，避免用户被困在登录态。
 		_ = h.svc.Logout(c.Request.Context(), raw)
 	}
 	c.SetSameSite(http.SameSiteLaxMode)
@@ -89,9 +90,9 @@ func (h *AuthHandler) Logout(c *gin.Context) {
 
 // Me 处理 GET /api/v1/me，返回对齐前端 MeResponse 的 { user, serverTime, csrfToken }。
 func (h *AuthHandler) Me(c *gin.Context) {
-	p, ok := PrincipalFromGin(c)
+	p, ok := httpx.PrincipalFromGin(c)
 	if !ok {
-		RespondError(c, protocol.ErrUnauthorized)
+		httpx.RespondError(c, protocol.ErrUnauthorized)
 		return
 	}
 	serverNow, err := h.svc.ServerNow(c.Request.Context())
@@ -114,22 +115,22 @@ func (h *AuthHandler) Me(c *gin.Context) {
 	})
 }
 
-// AuthMiddleware 验证服务端 Cookie 会话并注入 AuthPrincipal（对应 §4.2、§6.1）。
+// AuthMiddleware 验证服务端 Cookie 会话并注入 Principal（对应 §4.2、§6.1）。
 func (h *AuthHandler) AuthMiddleware() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		raw, err := c.Cookie(SessionCookieName)
 		if err != nil || raw == "" {
-			RespondError(c, protocol.ErrUnauthorized)
+			httpx.RespondError(c, protocol.ErrUnauthorized)
 			c.Abort()
 			return
 		}
 		p, err := h.svc.Authenticate(c.Request.Context(), raw)
 		if err != nil {
-			RespondError(c, protocol.ErrUnauthorized)
+			httpx.RespondError(c, protocol.ErrUnauthorized)
 			c.Abort()
 			return
 		}
-		c.Set(principalCtxKey, p)
+		httpx.SetPrincipal(c, p)
 		c.Next()
 	}
 }
@@ -142,14 +143,14 @@ func (h *AuthHandler) CSRFMiddleware() gin.HandlerFunc {
 			c.Next()
 			return
 		}
-		p, ok := PrincipalFromGin(c)
+		p, ok := httpx.PrincipalFromGin(c)
 		if !ok {
-			RespondError(c, protocol.ErrUnauthorized)
+			httpx.RespondError(c, protocol.ErrUnauthorized)
 			c.Abort()
 			return
 		}
 		if !h.svc.VerifyCSRFToken(p.TokenHash, c.GetHeader(CSRFHeaderName)) {
-			RespondError(c, protocol.NewAppError(http.StatusForbidden, "CSRF_INVALID", "invalid csrf token", nil))
+			httpx.RespondError(c, protocol.NewAppError(http.StatusForbidden, "CSRF_INVALID", "invalid csrf token", nil))
 			c.Abort()
 			return
 		}
@@ -164,29 +165,19 @@ func RequireRoles(roles ...protocol.UserRole) gin.HandlerFunc {
 		allowed[r] = struct{}{}
 	}
 	return func(c *gin.Context) {
-		p, ok := PrincipalFromGin(c)
+		p, ok := httpx.PrincipalFromGin(c)
 		if !ok {
-			RespondError(c, protocol.ErrUnauthorized)
+			httpx.RespondError(c, protocol.ErrUnauthorized)
 			c.Abort()
 			return
 		}
 		if _, exists := allowed[p.Role]; !exists {
-			RespondError(c, protocol.ErrForbidden)
+			httpx.RespondError(c, protocol.ErrForbidden)
 			c.Abort()
 			return
 		}
 		c.Next()
 	}
-}
-
-// PrincipalFromGin 从 Gin 上下文读取当前登录主体。
-func PrincipalFromGin(c *gin.Context) (*AuthPrincipal, bool) {
-	v, exists := c.Get(principalCtxKey)
-	if !exists {
-		return nil, false
-	}
-	p, ok := v.(*AuthPrincipal)
-	return p, ok
 }
 
 // AuditListFunc 提供管理员只读分页查询审计日志的窄回调。
@@ -205,17 +196,10 @@ func NewAdminUserHandler(svc *IdentityService, listAudit AuditListFunc) *AdminUs
 
 // ListUsers 处理 GET /api/v1/admin/users。
 func (h *AdminUserHandler) ListUsers(c *gin.Context) {
-	page, _ := strconv.Atoi(c.DefaultQuery("page", "1"))
-	size, _ := strconv.Atoi(c.DefaultQuery("size", "20"))
-	if page <= 0 {
-		page = 1
-	}
-	if size <= 0 || size > 100 {
-		size = 20
-	}
+	page, size := httpx.ParsePage(c)
 	users, total, err := h.svc.ListUsers(c.Request.Context(), page, size)
 	if err != nil {
-		RespondError(c, err)
+		httpx.RespondError(c, err)
 		return
 	}
 	items := make([]userSummaryDTO, 0, len(users))
@@ -229,7 +213,7 @@ func (h *AdminUserHandler) ListUsers(c *gin.Context) {
 func (h *AdminUserHandler) ListStudents(c *gin.Context) {
 	users, err := h.svc.ListActiveStudents(c.Request.Context())
 	if err != nil {
-		RespondError(c, err)
+		httpx.RespondError(c, err)
 		return
 	}
 	items := make([]userSummaryDTO, 0, len(users))
@@ -241,21 +225,14 @@ func (h *AdminUserHandler) ListStudents(c *gin.Context) {
 
 // ListAudit 处理 GET /api/v1/admin/audit。
 func (h *AdminUserHandler) ListAudit(c *gin.Context) {
-	page, _ := strconv.Atoi(c.DefaultQuery("page", "1"))
-	size, _ := strconv.Atoi(c.DefaultQuery("size", "20"))
-	if page <= 0 {
-		page = 1
-	}
-	if size <= 0 || size > 100 {
-		size = 20
-	}
+	page, size := httpx.ParsePage(c)
 	if h.listAudit == nil {
 		c.JSON(http.StatusOK, gin.H{"items": []logging.AuditLogView{}, "total": 0, "page": page, "size": size})
 		return
 	}
 	items, total, err := h.listAudit(c.Request.Context(), page, size)
 	if err != nil {
-		RespondError(c, err)
+		httpx.RespondError(c, err)
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"items": items, "total": total, "page": page, "size": size})
@@ -270,15 +247,15 @@ type createUserRequest struct {
 
 // CreateUser 处理 POST /api/v1/admin/users。
 func (h *AdminUserHandler) CreateUser(c *gin.Context) {
-	actor, _ := PrincipalFromGin(c)
+	actor, _ := httpx.PrincipalFromGin(c)
 	var req createUserRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
-		RespondError(c, protocol.NewAppError(http.StatusUnprocessableEntity, "VALIDATION_ERROR", "invalid request body", err))
+		httpx.RespondError(c, protocol.NewAppError(http.StatusUnprocessableEntity, "VALIDATION_ERROR", "invalid request body", err))
 		return
 	}
 	u, err := h.svc.CreateUser(c.Request.Context(), actor, req.Username, req.DisplayName, req.InitialPassword, req.Role)
 	if err != nil {
-		RespondError(c, err)
+		httpx.RespondError(c, err)
 		return
 	}
 	c.JSON(http.StatusCreated, toUserSummaryDTO(u))
@@ -290,19 +267,19 @@ type updateUserStatusRequest struct {
 
 // UpdateUserStatus 处理 PATCH /api/v1/admin/users/{id}/status。
 func (h *AdminUserHandler) UpdateUserStatus(c *gin.Context) {
-	actor, _ := PrincipalFromGin(c)
-	targetID, err := strconv.ParseUint(c.Param("id"), 10, 64)
+	actor, _ := httpx.PrincipalFromGin(c)
+	targetID, err := httpx.PathUint64(c, "id")
 	if err != nil {
-		RespondError(c, protocol.NewAppError(http.StatusUnprocessableEntity, "VALIDATION_ERROR", "invalid user id", err))
+		httpx.RespondError(c, err)
 		return
 	}
 	var req updateUserStatusRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
-		RespondError(c, protocol.NewAppError(http.StatusUnprocessableEntity, "VALIDATION_ERROR", "invalid status payload", err))
+		httpx.RespondError(c, protocol.NewAppError(http.StatusUnprocessableEntity, "VALIDATION_ERROR", "invalid status payload", err))
 		return
 	}
 	if err := h.svc.UpdateUserStatus(c.Request.Context(), actor, targetID, req.Status); err != nil {
-		RespondError(c, err)
+		httpx.RespondError(c, err)
 		return
 	}
 	updated, err := h.svc.GetUserByID(c.Request.Context(), targetID)
@@ -311,17 +288,4 @@ func (h *AdminUserHandler) UpdateUserStatus(c *gin.Context) {
 		return
 	}
 	c.JSON(http.StatusOK, toUserSummaryDTO(updated))
-}
-
-// RespondError 输出统一 JSON 错误格式并附带 requestId（对应 §6.1）。
-func RespondError(c *gin.Context, err error) {
-	status, code, msg, retryAfter := protocol.MapErrorToHTTP(err)
-	if retryAfter > 0 {
-		c.Header("Retry-After", strconv.Itoa(retryAfter))
-	}
-	c.JSON(status, protocol.ErrorResponse{
-		Code:      code,
-		Message:   msg,
-		RequestID: logging.RequestIDFromContext(c.Request.Context()),
-	})
 }

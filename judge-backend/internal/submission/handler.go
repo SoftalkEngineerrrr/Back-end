@@ -7,7 +7,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 
-	"github.com/SoftalkEngineerrrr/Back-end/internal/identity"
+	"github.com/SoftalkEngineerrrr/Back-end/internal/httpx"
 	"github.com/SoftalkEngineerrrr/Back-end/internal/protocol"
 )
 
@@ -30,27 +30,27 @@ type submitRequest struct {
 
 // Submit 处理 POST /api/v1/submissions，校验 Idempotency-Key 后交由 SubmissionService 持久化并返回 202。
 func (h *SubmissionHandler) Submit(c *gin.Context) {
-	p, _ := identity.PrincipalFromGin(c)
+	p, _ := httpx.PrincipalFromGin(c)
 	idempotencyKey := c.GetHeader("Idempotency-Key")
 	if idempotencyKey == "" {
-		identity.RespondError(c, protocol.NewAppError(http.StatusUnprocessableEntity, "VALIDATION_ERROR", "Idempotency-Key header is required", nil))
+		httpx.RespondError(c, protocol.NewAppError(http.StatusUnprocessableEntity, "VALIDATION_ERROR", "Idempotency-Key header is required", nil))
 		return
 	}
 	var req submitRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
-		identity.RespondError(c, protocol.NewAppError(http.StatusUnprocessableEntity, "VALIDATION_ERROR", "invalid submission payload", err))
+		httpx.RespondError(c, protocol.NewAppError(http.StatusUnprocessableEntity, "VALIDATION_ERROR", "invalid submission payload", err))
 		return
 	}
 	problemID, err := strconv.ParseUint(req.ProblemID, 10, 64)
 	if err != nil {
-		identity.RespondError(c, protocol.ErrValidation)
+		httpx.RespondError(c, protocol.ErrValidation)
 		return
 	}
 	var examID *uint64
 	if req.ExamID != nil && *req.ExamID != "" {
 		eid, err := strconv.ParseUint(*req.ExamID, 10, 64)
 		if err != nil {
-			identity.RespondError(c, protocol.ErrValidation)
+			httpx.RespondError(c, protocol.ErrValidation)
 			return
 		}
 		examID = &eid
@@ -63,7 +63,7 @@ func (h *SubmissionHandler) Submit(c *gin.Context) {
 		SourceCode: req.SourceCode,
 	}, idempotencyKey)
 	if err != nil {
-		identity.RespondError(c, err)
+		httpx.RespondError(c, err)
 		return
 	}
 	c.JSON(http.StatusAccepted, res)
@@ -81,15 +81,8 @@ func NewQueryHandler(svc *AuthorizedQueryService) *QueryHandler {
 
 // List 处理 GET /api/v1/submissions。
 func (h *QueryHandler) List(c *gin.Context) {
-	p, _ := identity.PrincipalFromGin(c)
-	page, _ := strconv.Atoi(c.DefaultQuery("page", "1"))
-	size, _ := strconv.Atoi(c.DefaultQuery("size", "20"))
-	if page <= 0 {
-		page = 1
-	}
-	if size <= 0 || size > 100 {
-		size = 20
-	}
+	p, _ := httpx.PrincipalFromGin(c)
+	page, size := httpx.ParsePage(c)
 
 	var examID, problemID *uint64
 	if raw := strings.TrimSpace(c.Query("examId")); raw != "" {
@@ -128,7 +121,7 @@ func (h *QueryHandler) List(c *gin.Context) {
 		Size:        size,
 	})
 	if err != nil {
-		identity.RespondError(c, err)
+		httpx.RespondError(c, err)
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"items": items, "total": total, "page": page, "size": size})
@@ -136,15 +129,15 @@ func (h *QueryHandler) List(c *gin.Context) {
 
 // Get 处理 GET /api/v1/submissions/{id}。
 func (h *QueryHandler) Get(c *gin.Context) {
-	p, _ := identity.PrincipalFromGin(c)
-	subID, err := strconv.ParseUint(c.Param("id"), 10, 64)
+	p, _ := httpx.PrincipalFromGin(c)
+	subID, err := httpx.PathUint64(c, "id")
 	if err != nil {
-		identity.RespondError(c, protocol.ErrValidation)
+		httpx.RespondError(c, err)
 		return
 	}
 	view, err := h.svc.QuerySubmission(c.Request.Context(), p, subID)
 	if err != nil {
-		identity.RespondError(c, err)
+		httpx.RespondError(c, err)
 		return
 	}
 	c.JSON(http.StatusOK, view)

@@ -13,7 +13,6 @@ import (
 
 	"github.com/jmoiron/sqlx"
 
-	"github.com/SoftalkEngineerrrr/Back-end/internal/identity"
 	"github.com/SoftalkEngineerrrr/Back-end/internal/platform/artifact"
 	"github.com/SoftalkEngineerrrr/Back-end/internal/platform/logging"
 	"github.com/SoftalkEngineerrrr/Back-end/internal/platform/mysql"
@@ -321,17 +320,11 @@ func (s *RecoveryService) RepublishStaleQueuedAttempts(ctx context.Context) erro
 
 // AdminListTasks 返回管理员排查的提交与尝试列表（对应 UC-11、§6.1）。
 func (s *RecoveryService) AdminListTasks(ctx context.Context, filter TaskFilter) ([]AdminTaskSummary, int64, error) {
-	if filter.Page <= 0 {
-		filter.Page = 1
-	}
-	if filter.Size <= 0 || filter.Size > 100 {
-		filter.Size = 20
-	}
 	return s.repo.ListTasks(ctx, filter)
 }
 
 // AdminRecoverSubmission 管理员人工恢复 FAILED 提交（需原因、幂等语义、已 CLOSED 考试拒绝并写审计，对应 §4.8.3、§6.1）。
-func (s *RecoveryService) AdminRecoverSubmission(ctx context.Context, admin *identity.AuthPrincipal, submissionID uint64, reason string) (uint64, uint32, bool, error) {
+func (s *RecoveryService) AdminRecoverSubmission(ctx context.Context, admin *protocol.Principal, submissionID uint64, reason string) (uint64, uint32, bool, error) {
 	if strings.TrimSpace(reason) == "" {
 		return 0, 0, false, fmt.Errorf("%w: recovery reason is required", protocol.ErrValidation)
 	}

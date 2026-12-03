@@ -11,7 +11,6 @@ import (
 
 	"github.com/jmoiron/sqlx"
 
-	"github.com/SoftalkEngineerrrr/Back-end/internal/identity"
 	"github.com/SoftalkEngineerrrr/Back-end/internal/platform/artifact"
 	"github.com/SoftalkEngineerrrr/Back-end/internal/platform/logging"
 	"github.com/SoftalkEngineerrrr/Back-end/internal/platform/mysql"
@@ -40,31 +39,20 @@ func NewExamService(db *sqlx.DB, repo ExamRepository, artifacts artifact.Store, 
 	}
 }
 
-func canManageExamOwner(actor *identity.AuthPrincipal, ownerID uint64) bool {
+func canManageExamOwner(actor *protocol.Principal, ownerID uint64) bool {
 	if actor == nil {
 		return false
 	}
 	return actor.Role == protocol.RoleAdmin || actor.UserID == ownerID
 }
 
-func normalizeExamPage(page, size int) (int, int) {
-	if page <= 0 {
-		page = 1
-	}
-	if size <= 0 || size > 100 {
-		size = 20
-	}
-	return page, size
-}
-
 // ListPapers 返回教师本人的试卷分页列表（对应 GET /teacher/papers）。
-func (s *ExamService) ListPapers(ctx context.Context, actor *identity.AuthPrincipal, page, size int) ([]PaperSummaryDTO, int64, error) {
-	page, size = normalizeExamPage(page, size)
+func (s *ExamService) ListPapers(ctx context.Context, actor *protocol.Principal, page, size int) ([]PaperSummaryDTO, int64, error) {
 	return s.repo.ListPapers(ctx, actor.UserID, actor.Role == protocol.RoleAdmin, page, size)
 }
 
 // GetPaperDetail 返回试卷详情及题项列表（对应 GET /teacher/papers/{id}）。
-func (s *ExamService) GetPaperDetail(ctx context.Context, actor *identity.AuthPrincipal, paperID uint64) (*PaperDetailDTO, error) {
+func (s *ExamService) GetPaperDetail(ctx context.Context, actor *protocol.Principal, paperID uint64) (*PaperDetailDTO, error) {
 	p, err := s.repo.FindPaperByID(ctx, paperID)
 	if err != nil || !canManageExamOwner(actor, p.OwnerID) {
 		return nil, protocol.ErrNotFound
@@ -91,7 +79,7 @@ func (s *ExamService) GetPaperDetail(ctx context.Context, actor *identity.AuthPr
 }
 
 // CreatePaper 创建草稿试卷（对应 UC-06、§6.1 POST /teacher/papers）。
-func (s *ExamService) CreatePaper(ctx context.Context, teacher *identity.AuthPrincipal, title string) (*Paper, error) {
+func (s *ExamService) CreatePaper(ctx context.Context, teacher *protocol.Principal, title string) (*Paper, error) {
 	if strings.TrimSpace(title) == "" || len(title) > 200 {
 		return nil, fmt.Errorf("%w: invalid paper title", protocol.ErrValidation)
 	}
@@ -112,7 +100,7 @@ func (s *ExamService) CreatePaper(ctx context.Context, teacher *identity.AuthPri
 }
 
 // UpdatePaperItems 整体替换草稿试卷题项，使用乐观锁 revision 校验（对应 §5.3.6-5.3.7、§6.1 PUT /teacher/papers/{id}/items）。
-func (s *ExamService) UpdatePaperItems(ctx context.Context, teacher *identity.AuthPrincipal, paperID uint64, expectedRevision uint32, items []PaperItem) error {
+func (s *ExamService) UpdatePaperItems(ctx context.Context, teacher *protocol.Principal, paperID uint64, expectedRevision uint32, items []PaperItem) error {
 	if len(items) == 0 || len(items) > 20 {
 		return fmt.Errorf("%w: paper items must be 1..20", protocol.ErrValidation)
 	}
@@ -129,7 +117,7 @@ func (s *ExamService) UpdatePaperItems(ctx context.Context, teacher *identity.Au
 }
 
 // CreateExam 创建草稿考试并绑定自己的试卷与受信任编译环境摘要（对应 UC-06、§6.1 POST /teacher/exams）。
-func (s *ExamService) CreateExam(ctx context.Context, teacher *identity.AuthPrincipal, paperID uint64, title string, startAt, endAt time.Time) (*Exam, error) {
+func (s *ExamService) CreateExam(ctx context.Context, teacher *protocol.Principal, paperID uint64, title string, startAt, endAt time.Time) (*Exam, error) {
 	if err := ValidateExamSchedule(startAt, endAt); err != nil {
 		return nil, err
 	}
@@ -160,7 +148,7 @@ func (s *ExamService) CreateExam(ctx context.Context, teacher *identity.AuthPrin
 }
 
 // GetExamDraft 返回教师管理考试详情与名单（对应 GET /teacher/exams/{id}）。
-func (s *ExamService) GetExamDraft(ctx context.Context, actor *identity.AuthPrincipal, examID uint64) (*ExamDraftDTO, error) {
+func (s *ExamService) GetExamDraft(ctx context.Context, actor *protocol.Principal, examID uint64) (*ExamDraftDTO, error) {
 	dbNow, err := mysql.NowUTC(ctx, s.db)
 	if err != nil {
 		return nil, err
@@ -193,7 +181,7 @@ func (s *ExamService) GetExamDraft(ctx context.Context, actor *identity.AuthPrin
 }
 
 // CheckExamPublish 执行考试发布前预检并返回阻塞项/警告清单（对应 GET /teacher/exams/{id}/publish-check）。
-func (s *ExamService) CheckExamPublish(ctx context.Context, actor *identity.AuthPrincipal, examID uint64) (*ExamPublishCheckDTO, error) {
+func (s *ExamService) CheckExamPublish(ctx context.Context, actor *protocol.Principal, examID uint64) (*ExamPublishCheckDTO, error) {
 	dbNow, err := mysql.NowUTC(ctx, s.db)
 	if err != nil {
 		return nil, err
@@ -271,7 +259,7 @@ func (s *ExamService) CheckExamPublish(ctx context.Context, actor *identity.Auth
 }
 
 // SetExamMembers 替换草稿考试的考生名单（对应 §5.3.9、§6.1 PUT /teacher/exams/{id}/members）。
-func (s *ExamService) SetExamMembers(ctx context.Context, teacher *identity.AuthPrincipal, examID uint64, userIDs []uint64) error {
+func (s *ExamService) SetExamMembers(ctx context.Context, teacher *protocol.Principal, examID uint64, userIDs []uint64) error {
 	if len(userIDs) == 0 {
 		return fmt.Errorf("%w: exam members cannot be empty", protocol.ErrValidation)
 	}
@@ -288,7 +276,7 @@ func (s *ExamService) SetExamMembers(ctx context.Context, teacher *identity.Auth
 }
 
 // PublishExam 严格按锁顺序校验并封存试卷、固定环境、将考试置为 SCHEDULED 并写审计日志（对应 S03、UC-06）。
-func (s *ExamService) PublishExam(ctx context.Context, teacher *identity.AuthPrincipal, examID uint64) error {
+func (s *ExamService) PublishExam(ctx context.Context, teacher *protocol.Principal, examID uint64) error {
 	return mysql.WithTx(ctx, s.db, func(tx *sqlx.Tx) error {
 		dbNow, err := mysql.NowUTC(ctx, tx)
 		if err != nil {
@@ -345,7 +333,7 @@ func (s *ExamService) PublishExam(ctx context.Context, teacher *identity.AuthPri
 }
 
 // CancelExam 仅允许所属教师在考试开始前取消考试（对应 T01、§6.1 POST /teacher/exams/{id}/cancel）。
-func (s *ExamService) CancelExam(ctx context.Context, teacher *identity.AuthPrincipal, examID uint64, reason string) error {
+func (s *ExamService) CancelExam(ctx context.Context, teacher *protocol.Principal, examID uint64, reason string) error {
 	if strings.TrimSpace(reason) == "" {
 		return fmt.Errorf("%w: cancel reason is required", protocol.ErrValidation)
 	}
@@ -376,7 +364,7 @@ func (s *ExamService) CancelExam(ctx context.Context, teacher *identity.AuthPrin
 }
 
 // ListExams 返回本人名单内或本人拥有的考试概要（保留兼容接口）。
-func (s *ExamService) ListExams(ctx context.Context, principal *identity.AuthPrincipal) ([]Exam, time.Time, error) {
+func (s *ExamService) ListExams(ctx context.Context, principal *protocol.Principal) ([]Exam, time.Time, error) {
 	dbNow, err := mysql.NowUTC(ctx, s.db)
 	if err != nil {
 		return nil, time.Time{}, err
@@ -386,8 +374,7 @@ func (s *ExamService) ListExams(ctx context.Context, principal *identity.AuthPri
 }
 
 // ListExamSummaries 分页返回对齐前端 ExamSummary 的考试列表。
-func (s *ExamService) ListExamSummaries(ctx context.Context, principal *identity.AuthPrincipal, teacherOnly bool, page, size int) ([]ExamSummaryDTO, int64, error) {
-	page, size = normalizeExamPage(page, size)
+func (s *ExamService) ListExamSummaries(ctx context.Context, principal *protocol.Principal, teacherOnly bool, page, size int) ([]ExamSummaryDTO, int64, error) {
 	dbNow, err := mysql.NowUTC(ctx, s.db)
 	if err != nil {
 		return nil, 0, err
@@ -396,7 +383,7 @@ func (s *ExamService) ListExamSummaries(ctx context.Context, principal *identity
 }
 
 // GetExamDetail 返回对齐前端 ExamDetail 的考试详情；未开始时考生 problems 恒为空数组（对应 UC-07、FT-03）。
-func (s *ExamService) GetExamDetail(ctx context.Context, principal *identity.AuthPrincipal, examID uint64) (*ExamDetailDTO, error) {
+func (s *ExamService) GetExamDetail(ctx context.Context, principal *protocol.Principal, examID uint64) (*ExamDetailDTO, error) {
 	dbNow, err := mysql.NowUTC(ctx, s.db)
 	if err != nil {
 		return nil, err
@@ -480,7 +467,7 @@ func (s *ExamService) GetExamDetail(ctx context.Context, principal *identity.Aut
 }
 
 // EnterExam 校验名单、服务端时间与状态后，幂等创建或复用唯一 exam_record 并返回试卷项（对应 UC-07、S05）。
-func (s *ExamService) EnterExam(ctx context.Context, principal *identity.AuthPrincipal, examID uint64) (*ExamRecord, []PaperItem, protocol.ExamState, time.Time, error) {
+func (s *ExamService) EnterExam(ctx context.Context, principal *protocol.Principal, examID uint64) (*ExamRecord, []PaperItem, protocol.ExamState, time.Time, error) {
 	var rec *ExamRecord
 	var items []PaperItem
 	var eff protocol.ExamState
@@ -514,7 +501,7 @@ func (s *ExamService) EnterExam(ctx context.Context, principal *identity.AuthPri
 }
 
 // GetExamProblemView 解析试卷中的固定题目版本与公开样例；未开考前对考生不可读（对应 §6.1 GET /exams/{id}/problems/{problemId}）。
-func (s *ExamService) GetExamProblemView(ctx context.Context, principal *identity.AuthPrincipal, examID, problemID uint64) (*ExamProblemViewDTO, error) {
+func (s *ExamService) GetExamProblemView(ctx context.Context, principal *protocol.Principal, examID, problemID uint64) (*ExamProblemViewDTO, error) {
 	dbNow, err := mysql.NowUTC(ctx, s.db)
 	if err != nil {
 		return nil, err
@@ -611,7 +598,7 @@ func NewGradingService(db *sqlx.DB, exams ExamRepository, subRead SubmissionQuer
 }
 
 // PreviewGrades 返回对齐前端 ExamGradeSummary 的阅卷汇总与阻塞项清单（对应 UC-08、BR-13）。
-func (s *GradingService) PreviewGrades(ctx context.Context, teacher *identity.AuthPrincipal, examID uint64) (*ExamGradeSummaryDTO, error) {
+func (s *GradingService) PreviewGrades(ctx context.Context, teacher *protocol.Principal, examID uint64) (*ExamGradeSummaryDTO, error) {
 	dbNow, err := mysql.NowUTC(ctx, s.db)
 	if err != nil {
 		return nil, err
@@ -727,7 +714,7 @@ func (s *GradingService) PreviewGrades(ctx context.Context, teacher *identity.Au
 }
 
 // PublishGrades 锁定考试行，确认已截止、无待评测且无未解决 SYSTEM_ERROR，补建未进入者 0 分记录并发布总分（对应 S05、BR-13、BR-14）。
-func (s *GradingService) PublishGrades(ctx context.Context, teacher *identity.AuthPrincipal, examID uint64) error {
+func (s *GradingService) PublishGrades(ctx context.Context, teacher *protocol.Principal, examID uint64) error {
 	return mysql.WithTx(ctx, s.db, func(tx *sqlx.Tx) error {
 		dbNow, err := mysql.NowUTC(ctx, tx)
 		if err != nil {
@@ -797,7 +784,7 @@ func (s *GradingService) PublishGrades(ctx context.Context, teacher *identity.Au
 }
 
 // GetMyGrade 仅在考试 CLOSED 后返回本人分题明细与总分，未发布返回 published=false（对应 UC-09、§6.1 GET /exams/{id}/my-grade）。
-func (s *GradingService) GetMyGrade(ctx context.Context, student *identity.AuthPrincipal, examID uint64) (*MyGradeDTO, error) {
+func (s *GradingService) GetMyGrade(ctx context.Context, student *protocol.Principal, examID uint64) (*MyGradeDTO, error) {
 	e, err := s.exams.FindExamByID(ctx, examID)
 	if err != nil {
 		return nil, protocol.ErrNotFound

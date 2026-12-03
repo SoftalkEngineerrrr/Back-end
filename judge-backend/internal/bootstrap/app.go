@@ -14,6 +14,7 @@ import (
 
 	"github.com/SoftalkEngineerrrr/Back-end/internal/exam"
 	exammysql "github.com/SoftalkEngineerrrr/Back-end/internal/exam/mysql"
+	"github.com/SoftalkEngineerrrr/Back-end/internal/httpx"
 	"github.com/SoftalkEngineerrrr/Back-end/internal/identity"
 	idmysql "github.com/SoftalkEngineerrrr/Back-end/internal/identity/mysql"
 	"github.com/SoftalkEngineerrrr/Back-end/internal/judge"
@@ -190,7 +191,7 @@ func newBaseRouter(logger *slog.Logger) *gin.Engine {
 	r.Use(requestIDMiddleware())
 	r.Use(gin.CustomRecovery(func(c *gin.Context, recovered any) {
 		logging.FromContext(c.Request.Context(), logger).Error("panic recovered", "panic", recovered)
-		identity.RespondError(c, protocol.NewAppError(http.StatusInternalServerError, "INTERNAL_ERROR", "internal server error", nil))
+		httpx.RespondError(c, protocol.NewAppError(http.StatusInternalServerError, "INTERNAL_ERROR", "internal server error", nil))
 		c.Abort()
 	}))
 	return r

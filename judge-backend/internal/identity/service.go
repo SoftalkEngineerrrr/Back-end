@@ -119,12 +119,6 @@ func (s *IdentityService) GetUserByID(ctx context.Context, id uint64) (*User, er
 
 // ListUsers 分页查询系统账户列表（对应 §6.1 GET /admin/users）。
 func (s *IdentityService) ListUsers(ctx context.Context, page, size int) ([]User, int64, error) {
-	if page <= 0 {
-		page = 1
-	}
-	if size <= 0 || size > 100 {
-		size = 20
-	}
 	return s.users.ListUsers(ctx, nil, false, page, size)
 }
 

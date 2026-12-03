@@ -12,7 +12,6 @@ import (
 	"github.com/google/uuid"
 	"github.com/jmoiron/sqlx"
 
-	"github.com/SoftalkEngineerrrr/Back-end/internal/identity"
 	"github.com/SoftalkEngineerrrr/Back-end/internal/platform/artifact"
 	"github.com/SoftalkEngineerrrr/Back-end/internal/platform/logging"
 	"github.com/SoftalkEngineerrrr/Back-end/internal/platform/mysql"
@@ -205,7 +204,7 @@ func NewAuthorizedQueryService(repo SubmissionRepository, artifacts artifact.Sto
 }
 
 // QuerySubmission 校验对象级权限并按练习/考试反馈策略剔除隐藏测试数据（对应 S04、BR-07、BR-08、BR-12）。
-func (s *AuthorizedQueryService) QuerySubmission(ctx context.Context, principal *identity.AuthPrincipal, submissionID uint64) (*SubmissionView, error) {
+func (s *AuthorizedQueryService) QuerySubmission(ctx context.Context, principal *protocol.Principal, submissionID uint64) (*SubmissionView, error) {
 	rec, err := s.repo.FindViewDetail(ctx, submissionID)
 	if err != nil {
 		return nil, protocol.ErrNotFound
@@ -336,15 +335,9 @@ func buildVerdictReason(verdict protocol.Verdict, cases []CaseResultView) string
 }
 
 // ListSubmissions 查询当前用户的提交历史或教师所属考试提交列表（对应 §6.1 GET /submissions）。
-func (s *AuthorizedQueryService) ListSubmissions(ctx context.Context, principal *identity.AuthPrincipal, filter ListFilter) ([]SubmissionListItemDTO, int64, error) {
+func (s *AuthorizedQueryService) ListSubmissions(ctx context.Context, principal *protocol.Principal, filter ListFilter) ([]SubmissionListItemDTO, int64, error) {
 	filter.ViewerUserID = principal.UserID
 	filter.ViewerRole = principal.Role
-	if filter.Page <= 0 {
-		filter.Page = 1
-	}
-	if filter.Size <= 0 || filter.Size > 100 {
-		filter.Size = 20
-	}
 	return s.repo.ListViews(ctx, filter)
 }
 

@@ -7,7 +7,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 
-	"github.com/SoftalkEngineerrrr/Back-end/internal/identity"
+	"github.com/SoftalkEngineerrrr/Back-end/internal/httpx"
 	"github.com/SoftalkEngineerrrr/Back-end/internal/protocol"
 )
 
@@ -24,13 +24,11 @@ func NewExamHandler(exams *ExamService, grading *GradingService) *ExamHandler {
 
 // ListPapers 处理 GET /api/v1/teacher/papers。
 func (h *ExamHandler) ListPapers(c *gin.Context) {
-	teacher, _ := identity.PrincipalFromGin(c)
-	page, _ := strconv.Atoi(c.DefaultQuery("page", "1"))
-	size, _ := strconv.Atoi(c.DefaultQuery("size", "20"))
-	page, size = normalizeExamPage(page, size)
+	teacher, _ := httpx.PrincipalFromGin(c)
+	page, size := httpx.ParsePage(c)
 	items, total, err := h.exams.ListPapers(c.Request.Context(), teacher, page, size)
 	if err != nil {
-		identity.RespondError(c, err)
+		httpx.RespondError(c, err)
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"items": items, "total": total, "page": page, "size": size})
@@ -38,15 +36,15 @@ func (h *ExamHandler) ListPapers(c *gin.Context) {
 
 // GetPaper 处理 GET /api/v1/teacher/papers/{id}。
 func (h *ExamHandler) GetPaper(c *gin.Context) {
-	teacher, _ := identity.PrincipalFromGin(c)
-	paperID, err := strconv.ParseUint(c.Param("id"), 10, 64)
+	teacher, _ := httpx.PrincipalFromGin(c)
+	paperID, err := httpx.PathUint64(c, "id")
 	if err != nil {
-		identity.RespondError(c, protocol.ErrValidation)
+		httpx.RespondError(c, err)
 		return
 	}
 	detail, err := h.exams.GetPaperDetail(c.Request.Context(), teacher, paperID)
 	if err != nil {
-		identity.RespondError(c, err)
+		httpx.RespondError(c, err)
 		return
 	}
 	c.JSON(http.StatusOK, detail)
@@ -58,20 +56,20 @@ type createPaperRequest struct {
 
 // CreatePaper 处理 POST /api/v1/teacher/papers。
 func (h *ExamHandler) CreatePaper(c *gin.Context) {
-	teacher, _ := identity.PrincipalFromGin(c)
+	teacher, _ := httpx.PrincipalFromGin(c)
 	var req createPaperRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
-		identity.RespondError(c, protocol.ErrValidation)
+		httpx.RespondError(c, protocol.ErrValidation)
 		return
 	}
 	p, err := h.exams.CreatePaper(c.Request.Context(), teacher, req.Title)
 	if err != nil {
-		identity.RespondError(c, err)
+		httpx.RespondError(c, err)
 		return
 	}
 	detail, err := h.exams.GetPaperDetail(c.Request.Context(), teacher, p.ID)
 	if err != nil {
-		identity.RespondError(c, err)
+		httpx.RespondError(c, err)
 		return
 	}
 	c.JSON(http.StatusCreated, detail)
@@ -90,22 +88,22 @@ type updatePaperItemsRequest struct {
 
 // UpdatePaperItems 处理 PUT /api/v1/teacher/papers/{id}/items。
 func (h *ExamHandler) UpdatePaperItems(c *gin.Context) {
-	teacher, _ := identity.PrincipalFromGin(c)
-	paperID, err := strconv.ParseUint(c.Param("id"), 10, 64)
+	teacher, _ := httpx.PrincipalFromGin(c)
+	paperID, err := httpx.PathUint64(c, "id")
 	if err != nil {
-		identity.RespondError(c, protocol.ErrValidation)
+		httpx.RespondError(c, err)
 		return
 	}
 	var req updatePaperItemsRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
-		identity.RespondError(c, protocol.ErrValidation)
+		httpx.RespondError(c, protocol.ErrValidation)
 		return
 	}
 	items := make([]PaperItem, 0, len(req.Items))
 	for _, it := range req.Items {
 		vid, err := strconv.ParseUint(it.ProblemVersionID, 10, 64)
 		if err != nil {
-			identity.RespondError(c, protocol.ErrValidation)
+			httpx.RespondError(c, protocol.ErrValidation)
 			return
 		}
 		items = append(items, PaperItem{
@@ -115,12 +113,12 @@ func (h *ExamHandler) UpdatePaperItems(c *gin.Context) {
 		})
 	}
 	if err := h.exams.UpdatePaperItems(c.Request.Context(), teacher, paperID, req.Revision, items); err != nil {
-		identity.RespondError(c, err)
+		httpx.RespondError(c, err)
 		return
 	}
 	detail, err := h.exams.GetPaperDetail(c.Request.Context(), teacher, paperID)
 	if err != nil {
-		identity.RespondError(c, err)
+		httpx.RespondError(c, err)
 		return
 	}
 	c.JSON(http.StatusOK, detail)
@@ -128,13 +126,11 @@ func (h *ExamHandler) UpdatePaperItems(c *gin.Context) {
 
 // ListTeacherExams 处理 GET /api/v1/teacher/exams。
 func (h *ExamHandler) ListTeacherExams(c *gin.Context) {
-	teacher, _ := identity.PrincipalFromGin(c)
-	page, _ := strconv.Atoi(c.DefaultQuery("page", "1"))
-	size, _ := strconv.Atoi(c.DefaultQuery("size", "20"))
-	page, size = normalizeExamPage(page, size)
+	teacher, _ := httpx.PrincipalFromGin(c)
+	page, size := httpx.ParsePage(c)
 	items, total, err := h.exams.ListExamSummaries(c.Request.Context(), teacher, true, page, size)
 	if err != nil {
-		identity.RespondError(c, err)
+		httpx.RespondError(c, err)
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"items": items, "total": total, "page": page, "size": size})
@@ -142,15 +138,15 @@ func (h *ExamHandler) ListTeacherExams(c *gin.Context) {
 
 // GetTeacherExam 处理 GET /api/v1/teacher/exams/{id}。
 func (h *ExamHandler) GetTeacherExam(c *gin.Context) {
-	teacher, _ := identity.PrincipalFromGin(c)
-	examID, err := strconv.ParseUint(c.Param("id"), 10, 64)
+	teacher, _ := httpx.PrincipalFromGin(c)
+	examID, err := httpx.PathUint64(c, "id")
 	if err != nil {
-		identity.RespondError(c, protocol.ErrValidation)
+		httpx.RespondError(c, err)
 		return
 	}
 	draft, err := h.exams.GetExamDraft(c.Request.Context(), teacher, examID)
 	if err != nil {
-		identity.RespondError(c, err)
+		httpx.RespondError(c, err)
 		return
 	}
 	c.JSON(http.StatusOK, draft)
@@ -165,25 +161,25 @@ type createExamRequest struct {
 
 // CreateExam 处理 POST /api/v1/teacher/exams。
 func (h *ExamHandler) CreateExam(c *gin.Context) {
-	teacher, _ := identity.PrincipalFromGin(c)
+	teacher, _ := httpx.PrincipalFromGin(c)
 	var req createExamRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
-		identity.RespondError(c, protocol.ErrValidation)
+		httpx.RespondError(c, protocol.ErrValidation)
 		return
 	}
 	paperID, err := strconv.ParseUint(req.PaperID, 10, 64)
 	if err != nil {
-		identity.RespondError(c, protocol.ErrValidation)
+		httpx.RespondError(c, protocol.ErrValidation)
 		return
 	}
 	e, err := h.exams.CreateExam(c.Request.Context(), teacher, paperID, req.Title, req.StartAt, req.EndAt)
 	if err != nil {
-		identity.RespondError(c, err)
+		httpx.RespondError(c, err)
 		return
 	}
 	draft, err := h.exams.GetExamDraft(c.Request.Context(), teacher, e.ID)
 	if err != nil {
-		identity.RespondError(c, err)
+		httpx.RespondError(c, err)
 		return
 	}
 	c.JSON(http.StatusCreated, draft)
@@ -195,33 +191,33 @@ type setMembersRequest struct {
 
 // SetMembers 处理 PUT /api/v1/teacher/exams/{id}/members。
 func (h *ExamHandler) SetMembers(c *gin.Context) {
-	teacher, _ := identity.PrincipalFromGin(c)
-	examID, err := strconv.ParseUint(c.Param("id"), 10, 64)
+	teacher, _ := httpx.PrincipalFromGin(c)
+	examID, err := httpx.PathUint64(c, "id")
 	if err != nil {
-		identity.RespondError(c, protocol.ErrValidation)
+		httpx.RespondError(c, err)
 		return
 	}
 	var req setMembersRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
-		identity.RespondError(c, protocol.ErrValidation)
+		httpx.RespondError(c, protocol.ErrValidation)
 		return
 	}
 	ids := make([]uint64, 0, len(req.UserIDs))
 	for _, raw := range req.UserIDs {
 		uid, err := strconv.ParseUint(raw, 10, 64)
 		if err != nil {
-			identity.RespondError(c, protocol.ErrValidation)
+			httpx.RespondError(c, protocol.ErrValidation)
 			return
 		}
 		ids = append(ids, uid)
 	}
 	if err := h.exams.SetExamMembers(c.Request.Context(), teacher, examID, ids); err != nil {
-		identity.RespondError(c, err)
+		httpx.RespondError(c, err)
 		return
 	}
 	draft, err := h.exams.GetExamDraft(c.Request.Context(), teacher, examID)
 	if err != nil {
-		identity.RespondError(c, err)
+		httpx.RespondError(c, err)
 		return
 	}
 	c.JSON(http.StatusOK, draft)
@@ -229,15 +225,15 @@ func (h *ExamHandler) SetMembers(c *gin.Context) {
 
 // CheckPublish 处理 GET /api/v1/teacher/exams/{id}/publish-check。
 func (h *ExamHandler) CheckPublish(c *gin.Context) {
-	teacher, _ := identity.PrincipalFromGin(c)
-	examID, err := strconv.ParseUint(c.Param("id"), 10, 64)
+	teacher, _ := httpx.PrincipalFromGin(c)
+	examID, err := httpx.PathUint64(c, "id")
 	if err != nil {
-		identity.RespondError(c, protocol.ErrValidation)
+		httpx.RespondError(c, err)
 		return
 	}
 	check, err := h.exams.CheckExamPublish(c.Request.Context(), teacher, examID)
 	if err != nil {
-		identity.RespondError(c, err)
+		httpx.RespondError(c, err)
 		return
 	}
 	c.JSON(http.StatusOK, check)
@@ -245,14 +241,14 @@ func (h *ExamHandler) CheckPublish(c *gin.Context) {
 
 // PublishExam 处理 POST /api/v1/teacher/exams/{id}/publish。
 func (h *ExamHandler) PublishExam(c *gin.Context) {
-	teacher, _ := identity.PrincipalFromGin(c)
-	examID, err := strconv.ParseUint(c.Param("id"), 10, 64)
+	teacher, _ := httpx.PrincipalFromGin(c)
+	examID, err := httpx.PathUint64(c, "id")
 	if err != nil {
-		identity.RespondError(c, protocol.ErrValidation)
+		httpx.RespondError(c, err)
 		return
 	}
 	if err := h.exams.PublishExam(c.Request.Context(), teacher, examID); err != nil {
-		identity.RespondError(c, err)
+		httpx.RespondError(c, err)
 		return
 	}
 	c.JSON(http.StatusOK, ExamPublishCheckDTO{OK: true, Problems: []ExamPublishCheckIssue{}})
@@ -264,24 +260,24 @@ type cancelExamRequest struct {
 
 // CancelExam 处理 POST /api/v1/teacher/exams/{id}/cancel。
 func (h *ExamHandler) CancelExam(c *gin.Context) {
-	teacher, _ := identity.PrincipalFromGin(c)
-	examID, err := strconv.ParseUint(c.Param("id"), 10, 64)
+	teacher, _ := httpx.PrincipalFromGin(c)
+	examID, err := httpx.PathUint64(c, "id")
 	if err != nil {
-		identity.RespondError(c, protocol.ErrValidation)
+		httpx.RespondError(c, err)
 		return
 	}
 	var req cancelExamRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
-		identity.RespondError(c, protocol.ErrValidation)
+		httpx.RespondError(c, protocol.ErrValidation)
 		return
 	}
 	if err := h.exams.CancelExam(c.Request.Context(), teacher, examID, req.Reason); err != nil {
-		identity.RespondError(c, err)
+		httpx.RespondError(c, err)
 		return
 	}
 	draft, err := h.exams.GetExamDraft(c.Request.Context(), teacher, examID)
 	if err != nil {
-		identity.RespondError(c, err)
+		httpx.RespondError(c, err)
 		return
 	}
 	c.JSON(http.StatusOK, draft)
@@ -289,13 +285,11 @@ func (h *ExamHandler) CancelExam(c *gin.Context) {
 
 // ListExams 处理 GET /api/v1/exams。
 func (h *ExamHandler) ListExams(c *gin.Context) {
-	p, _ := identity.PrincipalFromGin(c)
-	page, _ := strconv.Atoi(c.DefaultQuery("page", "1"))
-	size, _ := strconv.Atoi(c.DefaultQuery("size", "20"))
-	page, size = normalizeExamPage(page, size)
+	p, _ := httpx.PrincipalFromGin(c)
+	page, size := httpx.ParsePage(c)
 	items, total, err := h.exams.ListExamSummaries(c.Request.Context(), p, false, page, size)
 	if err != nil {
-		identity.RespondError(c, err)
+		httpx.RespondError(c, err)
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"items": items, "total": total, "page": page, "size": size})
@@ -303,15 +297,15 @@ func (h *ExamHandler) ListExams(c *gin.Context) {
 
 // GetExam 处理 GET /api/v1/exams/{id}。
 func (h *ExamHandler) GetExam(c *gin.Context) {
-	p, _ := identity.PrincipalFromGin(c)
-	examID, err := strconv.ParseUint(c.Param("id"), 10, 64)
+	p, _ := httpx.PrincipalFromGin(c)
+	examID, err := httpx.PathUint64(c, "id")
 	if err != nil {
-		identity.RespondError(c, protocol.ErrValidation)
+		httpx.RespondError(c, err)
 		return
 	}
 	detail, err := h.exams.GetExamDetail(c.Request.Context(), p, examID)
 	if err != nil {
-		identity.RespondError(c, err)
+		httpx.RespondError(c, err)
 		return
 	}
 	c.JSON(http.StatusOK, detail)
@@ -319,15 +313,15 @@ func (h *ExamHandler) GetExam(c *gin.Context) {
 
 // EnterExam 处理 POST /api/v1/exams/{id}/enter。
 func (h *ExamHandler) EnterExam(c *gin.Context) {
-	p, _ := identity.PrincipalFromGin(c)
-	examID, err := strconv.ParseUint(c.Param("id"), 10, 64)
+	p, _ := httpx.PrincipalFromGin(c)
+	examID, err := httpx.PathUint64(c, "id")
 	if err != nil {
-		identity.RespondError(c, protocol.ErrValidation)
+		httpx.RespondError(c, err)
 		return
 	}
 	rec, _, eff, dbNow, err := h.exams.EnterExam(c.Request.Context(), p, examID)
 	if err != nil {
-		identity.RespondError(c, err)
+		httpx.RespondError(c, err)
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{
@@ -339,20 +333,20 @@ func (h *ExamHandler) EnterExam(c *gin.Context) {
 
 // GetExamProblem 处理 GET /api/v1/exams/{id}/problems/{problemId}。
 func (h *ExamHandler) GetExamProblem(c *gin.Context) {
-	p, _ := identity.PrincipalFromGin(c)
-	examID, err := strconv.ParseUint(c.Param("id"), 10, 64)
+	p, _ := httpx.PrincipalFromGin(c)
+	examID, err := httpx.PathUint64(c, "id")
 	if err != nil {
-		identity.RespondError(c, protocol.ErrValidation)
+		httpx.RespondError(c, err)
 		return
 	}
-	problemID, err := strconv.ParseUint(c.Param("problemId"), 10, 64)
+	problemID, err := httpx.PathUint64(c, "problemId")
 	if err != nil {
-		identity.RespondError(c, protocol.ErrValidation)
+		httpx.RespondError(c, err)
 		return
 	}
 	detail, err := h.exams.GetExamProblemView(c.Request.Context(), p, examID, problemID)
 	if err != nil {
-		identity.RespondError(c, err)
+		httpx.RespondError(c, err)
 		return
 	}
 	c.JSON(http.StatusOK, detail)
@@ -360,15 +354,15 @@ func (h *ExamHandler) GetExamProblem(c *gin.Context) {
 
 // PreviewGrades 处理 GET /api/v1/teacher/exams/{id}/grades。
 func (h *ExamHandler) PreviewGrades(c *gin.Context) {
-	teacher, _ := identity.PrincipalFromGin(c)
-	examID, err := strconv.ParseUint(c.Param("id"), 10, 64)
+	teacher, _ := httpx.PrincipalFromGin(c)
+	examID, err := httpx.PathUint64(c, "id")
 	if err != nil {
-		identity.RespondError(c, protocol.ErrValidation)
+		httpx.RespondError(c, err)
 		return
 	}
 	preview, err := h.grading.PreviewGrades(c.Request.Context(), teacher, examID)
 	if err != nil {
-		identity.RespondError(c, err)
+		httpx.RespondError(c, err)
 		return
 	}
 	c.JSON(http.StatusOK, preview)
@@ -376,19 +370,19 @@ func (h *ExamHandler) PreviewGrades(c *gin.Context) {
 
 // PublishGrades 处理 POST /api/v1/teacher/exams/{id}/grades/publish。
 func (h *ExamHandler) PublishGrades(c *gin.Context) {
-	teacher, _ := identity.PrincipalFromGin(c)
-	examID, err := strconv.ParseUint(c.Param("id"), 10, 64)
+	teacher, _ := httpx.PrincipalFromGin(c)
+	examID, err := httpx.PathUint64(c, "id")
 	if err != nil {
-		identity.RespondError(c, protocol.ErrValidation)
+		httpx.RespondError(c, err)
 		return
 	}
 	if err := h.grading.PublishGrades(c.Request.Context(), teacher, examID); err != nil {
-		identity.RespondError(c, err)
+		httpx.RespondError(c, err)
 		return
 	}
 	summary, err := h.grading.PreviewGrades(c.Request.Context(), teacher, examID)
 	if err != nil {
-		identity.RespondError(c, err)
+		httpx.RespondError(c, err)
 		return
 	}
 	c.JSON(http.StatusOK, summary)
@@ -396,15 +390,15 @@ func (h *ExamHandler) PublishGrades(c *gin.Context) {
 
 // GetMyGrade 处理 GET /api/v1/exams/{id}/my-grade。
 func (h *ExamHandler) GetMyGrade(c *gin.Context) {
-	p, _ := identity.PrincipalFromGin(c)
-	examID, err := strconv.ParseUint(c.Param("id"), 10, 64)
+	p, _ := httpx.PrincipalFromGin(c)
+	examID, err := httpx.PathUint64(c, "id")
 	if err != nil {
-		identity.RespondError(c, protocol.ErrValidation)
+		httpx.RespondError(c, err)
 		return
 	}
 	view, err := h.grading.GetMyGrade(c.Request.Context(), p, examID)
 	if err != nil {
-		identity.RespondError(c, err)
+		httpx.RespondError(c, err)
 		return
 	}
 	c.JSON(http.StatusOK, view)

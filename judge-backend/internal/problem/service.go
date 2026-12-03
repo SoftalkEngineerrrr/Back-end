@@ -11,7 +11,6 @@ import (
 
 	"github.com/jmoiron/sqlx"
 
-	"github.com/SoftalkEngineerrrr/Back-end/internal/identity"
 	"github.com/SoftalkEngineerrrr/Back-end/internal/platform/artifact"
 	"github.com/SoftalkEngineerrrr/Back-end/internal/platform/logging"
 	"github.com/SoftalkEngineerrrr/Back-end/internal/platform/mysql"
@@ -38,36 +37,23 @@ func NewProblemService(db *sqlx.DB, repo ProblemRepository, artifacts artifact.S
 	}
 }
 
-func normalizePage(page, size int) (int, int) {
-	if page <= 0 {
-		page = 1
-	}
-	if size <= 0 || size > 100 {
-		size = 20 // 分页默认 20、最大 100（§6.1）
-	}
-	return page, size
-}
-
 // ListPublic 返回当前已公开且激活的练习题列表（对应 UC-03、BR-07）。
 func (s *ProblemService) ListPublic(ctx context.Context, filter ProblemFilter) ([]Problem, int64, error) {
-	filter.Page, filter.Size = normalizePage(filter.Page, filter.Size)
 	return s.repo.ListPublic(ctx, filter)
 }
 
 // ListPublicSummaries 返回对齐前端 ProblemSummary 的公开题库分页列表（支持关键词、难度筛选）。
 func (s *ProblemService) ListPublicSummaries(ctx context.Context, filter ProblemFilter) ([]ProblemSummaryDTO, int64, error) {
-	filter.Page, filter.Size = normalizePage(filter.Page, filter.Size)
 	return s.repo.ListPublicSummaries(ctx, filter)
 }
 
 // ListTeacherProblems 返回教师本人创建的题目列表（管理员可查看全部，对应 GET /teacher/problems）。
-func (s *ProblemService) ListTeacherProblems(ctx context.Context, actor *identity.AuthPrincipal, filter ProblemFilter) ([]ProblemSummaryDTO, int64, error) {
-	filter.Page, filter.Size = normalizePage(filter.Page, filter.Size)
+func (s *ProblemService) ListTeacherProblems(ctx context.Context, actor *protocol.Principal, filter ProblemFilter) ([]ProblemSummaryDTO, int64, error) {
 	return s.repo.ListTeacherSummaries(ctx, actor.UserID, actor.Role == protocol.RoleAdmin, filter)
 }
 
 // ListReadyVersions 返回组卷可选的 READY 题目版本列表（对应 GET /teacher/ready-versions）。
-func (s *ProblemService) ListReadyVersions(ctx context.Context, actor *identity.AuthPrincipal) ([]ReadyVersionOptionDTO, error) {
+func (s *ProblemService) ListReadyVersions(ctx context.Context, actor *protocol.Principal) ([]ReadyVersionOptionDTO, error) {
 	return s.repo.ListReadyVersions(ctx, actor.UserID, actor.Role == protocol.RoleAdmin)
 }
 
@@ -79,7 +65,7 @@ type PublicProblemDetail struct {
 }
 
 // GetPublic 返回公开题目的当前 READY 题面与公开样例，不返回隐藏测试点（对应 UC-03、BR-08）。
-func (s *ProblemService) GetPublic(ctx context.Context, principal *identity.AuthPrincipal, problemID uint64) (*PublicProblemDetail, error) {
+func (s *ProblemService) GetPublic(ctx context.Context, principal *protocol.Principal, problemID uint64) (*PublicProblemDetail, error) {
 	p, err := s.repo.FindProblemByID(ctx, problemID)
 	if err != nil {
 		return nil, protocol.ErrNotFound
@@ -113,7 +99,7 @@ func (s *ProblemService) GetPublic(ctx context.Context, principal *identity.Auth
 }
 
 // GetPublicDetail 返回对齐前端 ProblemDetail 的公开题面与公开样例原文（隐藏测试点绝不读取或暴露，BR-08）。
-func (s *ProblemService) GetPublicDetail(ctx context.Context, principal *identity.AuthPrincipal, problemID uint64) (*ProblemDetailDTO, error) {
+func (s *ProblemService) GetPublicDetail(ctx context.Context, principal *protocol.Principal, problemID uint64) (*ProblemDetailDTO, error) {
 	raw, err := s.GetPublic(ctx, principal, problemID)
 	if err != nil {
 		return nil, err
@@ -174,7 +160,7 @@ func (s *ProblemService) readSampleText(ctx context.Context, key string) string 
 	return string(b)
 }
 
-func canManageProblem(actor *identity.AuthPrincipal, p *Problem) bool {
+func canManageProblem(actor *protocol.Principal, p *Problem) bool {
 	if actor == nil || p == nil {
 		return false
 	}
@@ -182,7 +168,7 @@ func canManageProblem(actor *identity.AuthPrincipal, p *Problem) bool {
 }
 
 // GetVersionDraft 读取教师版本草稿详情（对应 GET /teacher/problem-versions/{id}）。
-func (s *ProblemService) GetVersionDraft(ctx context.Context, teacher *identity.AuthPrincipal, versionID uint64) (*ProblemVersionDraftDTO, error) {
+func (s *ProblemService) GetVersionDraft(ctx context.Context, teacher *protocol.Principal, versionID uint64) (*ProblemVersionDraftDTO, error) {
 	v, p, err := s.repo.FindVersionByID(ctx, versionID)
 	if err != nil {
 		return nil, protocol.ErrNotFound
@@ -247,12 +233,12 @@ func (s *ProblemService) buildVersionDraftDTO(ctx context.Context, p *Problem, v
 }
 
 // CreateProblem 创建新题目与首个 DRAFT 版本（对应 UC-02、§6.1 POST /teacher/problems）。
-func (s *ProblemService) CreateProblem(ctx context.Context, teacher *identity.AuthPrincipal, title, statementMD string, difficulty protocol.Difficulty) (*Problem, *ProblemVersion, error) {
+func (s *ProblemService) CreateProblem(ctx context.Context, teacher *protocol.Principal, title, statementMD string, difficulty protocol.Difficulty) (*Problem, *ProblemVersion, error) {
 	return s.CreateProblemWithVisibility(ctx, teacher, title, statementMD, difficulty, protocol.VisibilityPrivate)
 }
 
 // CreateProblemWithVisibility 创建题目并允许设置初始可见性（未发布 current_version_id 前仍不出现在公开题库）。
-func (s *ProblemService) CreateProblemWithVisibility(ctx context.Context, teacher *identity.AuthPrincipal, title, statementMD string, difficulty protocol.Difficulty, visibility protocol.ProblemVisibility) (*Problem, *ProblemVersion, error) {
+func (s *ProblemService) CreateProblemWithVisibility(ctx context.Context, teacher *protocol.Principal, title, statementMD string, difficulty protocol.Difficulty, visibility protocol.ProblemVisibility) (*Problem, *ProblemVersion, error) {
 	if visibility != protocol.VisibilityPublic && visibility != protocol.VisibilityPrivate {
 		visibility = protocol.VisibilityPrivate
 	}
@@ -290,7 +276,7 @@ func (s *ProblemService) CreateProblemWithVisibility(ctx context.Context, teache
 }
 
 // ForkVersion 从既有版本复制新草稿版本，保障 READY 版本不可变（sourceVersionID 为 0 时默认取最新版本，对应 BR-04）。
-func (s *ProblemService) ForkVersion(ctx context.Context, teacher *identity.AuthPrincipal, problemID, sourceVersionID uint64) (*ProblemVersion, error) {
+func (s *ProblemService) ForkVersion(ctx context.Context, teacher *protocol.Principal, problemID, sourceVersionID uint64) (*ProblemVersion, error) {
 	var created *ProblemVersion
 	err := mysql.WithTx(ctx, s.db, func(tx *sqlx.Tx) error {
 		p, err := s.repo.LockProblemByID(ctx, tx, problemID)
@@ -331,7 +317,7 @@ type UpdateDraftInput struct {
 }
 
 // UpdateDraftVersion 使用乐观锁 revision 更新 DRAFT 版本，拒绝编辑 VALIDATING 或 READY 版本（对应 UC-02、BR-04）。
-func (s *ProblemService) UpdateDraftVersion(ctx context.Context, teacher *identity.AuthPrincipal, versionID uint64, in UpdateDraftInput) error {
+func (s *ProblemService) UpdateDraftVersion(ctx context.Context, teacher *protocol.Principal, versionID uint64, in UpdateDraftInput) error {
 	return mysql.WithTx(ctx, s.db, func(tx *sqlx.Tx) error {
 		v, p, err := s.repo.LockVersionByID(ctx, tx, versionID)
 		if err != nil {
@@ -357,7 +343,7 @@ func (s *ProblemService) UpdateDraftVersion(ctx context.Context, teacher *identi
 // UploadTestCase 上传单个测试点的输入与期望输出文件，先写临时区再按哈希入只读对象区（对应 §5.3.5、§6.1）。
 func (s *ProblemService) UploadTestCase(
 	ctx context.Context,
-	teacher *identity.AuthPrincipal,
+	teacher *protocol.Principal,
 	versionID uint64,
 	ordinal uint16,
 	isSample bool,
@@ -422,7 +408,7 @@ func (s *ProblemService) UploadTestCase(
 // UploadTestCaseSide 支持前端按 input / expected 单侧增量上传测试点内容（对应 §6.1 单文件上传）。
 func (s *ProblemService) UploadTestCaseSide(
 	ctx context.Context,
-	teacher *identity.AuthPrincipal,
+	teacher *protocol.Principal,
 	versionID uint64,
 	ordinal uint16,
 	isSample bool,
@@ -503,7 +489,7 @@ func (s *ProblemService) UploadTestCaseSide(
 }
 
 // PublishProblem 将本题目某个 READY 版本设为当前公开入口或保留私有（对应 UC-02、§6.1 POST /teacher/problems/{id}/publish）。
-func (s *ProblemService) PublishProblem(ctx context.Context, teacher *identity.AuthPrincipal, problemID, versionID uint64, visibility protocol.ProblemVisibility) error {
+func (s *ProblemService) PublishProblem(ctx context.Context, teacher *protocol.Principal, problemID, versionID uint64, visibility protocol.ProblemVisibility) error {
 	return mysql.WithTx(ctx, s.db, func(tx *sqlx.Tx) error {
 		p, err := s.repo.LockProblemByID(ctx, tx, problemID)
 		if err != nil {
@@ -550,7 +536,7 @@ func NewReferenceValidationService(db *sqlx.DB, repo ProblemRepository, enqueuer
 }
 
 // ValidateVersion 锁定草稿、计算 content_hash、置为 VALIDATING 并入队 VALIDATION 提交（对应 UC-02、§5.3.4）。
-func (s *ReferenceValidationService) ValidateVersion(ctx context.Context, teacher *identity.AuthPrincipal, versionID uint64, language protocol.Language, sourceCode string) (uint64, error) {
+func (s *ReferenceValidationService) ValidateVersion(ctx context.Context, teacher *protocol.Principal, versionID uint64, language protocol.Language, sourceCode string) (uint64, error) {
 	if language == "" {
 		language = protocol.LangCPP17
 	}
