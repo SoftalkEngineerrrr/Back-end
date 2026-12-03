@@ -66,6 +66,7 @@ func (c *HTTPJudgeClient) doJSON(ctx context.Context, method, path string, reqBo
 	defer resp.Body.Close()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		// 仅用于拼装诊断错误信息，读取失败时以空正文回退。
 		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		return resp.StatusCode, fmt.Errorf("internal api %s %s status %d: %s", method, path, resp.StatusCode, string(raw))
 	}

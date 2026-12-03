@@ -151,8 +151,12 @@ func RunAPIWithPublisher(ctx context.Context, cfg APIConfig, customPub rabbitmq.
 	// 停机时使用有界清理 context，避免复用已取消的根 context（对应 §9.2）
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	_ = publicSrv.Shutdown(shutdownCtx)
-	_ = internalSrv.Shutdown(shutdownCtx)
+	if err := publicSrv.Shutdown(shutdownCtx); err != nil {
+		logger.Warn("public server shutdown error", "error", err)
+	}
+	if err := internalSrv.Shutdown(shutdownCtx); err != nil {
+		logger.Warn("internal server shutdown error", "error", err)
+	}
 	bgCancel()
 	wg.Wait()
 	return nil

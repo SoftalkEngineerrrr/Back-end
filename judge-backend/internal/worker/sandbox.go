@@ -225,6 +225,7 @@ func (w *limitedFileWriter) Write(p []byte) (int, error) {
 	if w.written+int64(len(p)) > w.limit {
 		remain := w.limit - w.written
 		if remain > 0 {
+			// 超出输出限制后尽力写入剩余配额，写失败不影响立即触发的 OLE 中断。
 			_, _ = w.f.Write(p[:remain])
 			w.written += remain
 		}
@@ -446,6 +447,7 @@ func (a *IsolateSandboxAdapter) runWithIsolate(ctx context.Context, workDir stri
 		return &RunResult{InfraFailure: true, InfraCode: "ISOLATE_INIT_FAILED"}, fmt.Errorf("isolate init: %w (%s)", err, string(initOut))
 	}
 	defer func() {
+		// 沙箱清理属 best-effort 收尾，避免覆盖主运行返回结果。
 		_ = exec.Command("isolate", "--cg", "-b", boxStr, "--cleanup").Run()
 	}()
 
@@ -477,6 +479,7 @@ func (a *IsolateSandboxAdapter) runWithIsolate(ctx context.Context, workDir stri
 		"--stderr=/dev/null",
 		"--run", "--", "./main",
 	}
+	// isolate 在用户程序非零退出、超时或超内存时均返回非 0，真实结果由后续 meta 文件解析。
 	_ = exec.CommandContext(ctx, "isolate", args...).Run()
 
 	meta := parseIsolateMeta(metaPath)
@@ -536,6 +539,7 @@ func (a *IsolateSandboxAdapter) Terminate(_ context.Context, executionID string)
 	pid, ok := a.activePID[executionID]
 	a.activeMu.Unlock()
 	if ok && pid > 0 {
+		// 目标进程组可能已自然退出，ESRCH 可安全忽略。
 		_ = syscall.Kill(-pid, syscall.SIGKILL)
 	}
 	return nil

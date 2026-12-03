@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"fmt"
 	"log"
 	"os"
 	"strings"
@@ -184,7 +183,10 @@ func ensureUser(ctx context.Context, db *sqlx.DB, enc identity.PasswordEncoder, 
 	if err != nil {
 		log.Fatalf("insert user %s: %v", username, err)
 	}
-	id, _ := res.LastInsertId()
+	id, err := res.LastInsertId()
+	if err != nil {
+		log.Fatalf("read inserted user id for %s: %v", username, err)
+	}
 	return uint64(id)
 }
 
@@ -208,7 +210,10 @@ func ensureProblem(ctx context.Context, db *sqlx.DB, store artifact.Store, owner
 		if err != nil {
 			return err
 		}
-		pid, _ := pRes.LastInsertId()
+		pid, err := pRes.LastInsertId()
+		if err != nil {
+			return err
+		}
 		problemID = uint64(pid)
 
 		v := &problem.ProblemVersion{
@@ -264,7 +269,10 @@ func ensureProblem(ctx context.Context, db *sqlx.DB, store artifact.Store, owner
 		if err != nil {
 			return err
 		}
-		vid, _ := vRes.LastInsertId()
+		vid, err := vRes.LastInsertId()
+		if err != nil {
+			return err
+		}
 		versionID = uint64(vid)
 
 		for _, tc := range cases {
@@ -294,13 +302,19 @@ func ensurePaper(ctx context.Context, db *sqlx.DB, ownerID uint64, title string,
 	if err := db.GetContext(ctx, &id, `SELECT id FROM paper WHERE title = ? LIMIT 1`, title); err == nil {
 		return id
 	}
-	dbNow, _ := mysql.NowUTC(ctx, db)
-	err := mysql.WithTx(ctx, db, func(tx *sqlx.Tx) error {
+	dbNow, err := mysql.NowUTC(ctx, db)
+	if err != nil {
+		log.Fatalf("query db time for paper %s: %v", title, err)
+	}
+	err = mysql.WithTx(ctx, db, func(tx *sqlx.Tx) error {
 		res, err := tx.ExecContext(ctx, `INSERT INTO paper (owner_id, title, status, revision, sealed_at) VALUES (?, ?, 'SEALED', 1, ?)`, ownerID, title, dbNow)
 		if err != nil {
 			return err
 		}
-		pid, _ := res.LastInsertId()
+		pid, err := res.LastInsertId()
+		if err != nil {
+			return err
+		}
 		id = uint64(pid)
 		for _, it := range items {
 			if _, err := tx.ExecContext(ctx, `INSERT INTO paper_item (paper_id, problem_version_id, ordinal, full_score) VALUES (?, ?, ?, ?)`,
@@ -329,7 +343,10 @@ func ensureExam(ctx context.Context, db *sqlx.DB, ownerID, paperID uint64, title
 		if err != nil {
 			return err
 		}
-		eid, _ := res.LastInsertId()
+		eid, err := res.LastInsertId()
+		if err != nil {
+			return err
+		}
 		id = uint64(eid)
 		for _, uid := range memberIDs {
 			if _, err := tx.ExecContext(ctx, `INSERT IGNORE INTO exam_member (exam_id, user_id) VALUES (?, ?)`, id, uid); err != nil {
@@ -341,6 +358,5 @@ func ensureExam(ctx context.Context, db *sqlx.DB, ownerID, paperID uint64, title
 	if err != nil {
 		log.Fatalf("seed exam %s: %v", title, err)
 	}
-	_ = fmt.Sprintf("exam %d created", id)
 	return id
 }

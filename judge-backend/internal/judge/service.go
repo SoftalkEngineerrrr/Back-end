@@ -254,7 +254,7 @@ func (s *RecoveryService) RecoverExpiredAttempts(ctx context.Context) error {
 		return err
 	}
 	for _, attemptID := range expiredIDs {
-		_ = mysql.WithTx(ctx, s.db, func(tx *sqlx.Tx) error {
+		if err := mysql.WithTx(ctx, s.db, func(tx *sqlx.Tx) error {
 			now, err := mysql.NowUTC(ctx, tx)
 			if err != nil {
 				return err
@@ -275,7 +275,9 @@ func (s *RecoveryService) RecoverExpiredAttempts(ctx context.Context) error {
 				return s.onValidation(ctx, tx, snap.ProblemVersionID, snap.VersionContentHash, protocol.VerdictSystemError, now)
 			}
 			return nil
-		})
+		}); err != nil {
+			s.logger.Warn("recover expired attempt failed", "attemptId", attemptID, "error", err)
+		}
 	}
 
 	dueSubIDs, err := s.repo.FindDueRetrySubmissionIDs(ctx, dbNow, 50)
@@ -283,14 +285,16 @@ func (s *RecoveryService) RecoverExpiredAttempts(ctx context.Context) error {
 		return err
 	}
 	for _, subID := range dueSubIDs {
-		_ = mysql.WithTx(ctx, s.db, func(tx *sqlx.Tx) error {
+		if err := mysql.WithTx(ctx, s.db, func(tx *sqlx.Tx) error {
 			now, err := mysql.NowUTC(ctx, tx)
 			if err != nil {
 				return err
 			}
 			_, err = s.repo.CreateRetryAttemptAndOutbox(ctx, tx, subID, now)
 			return err
-		})
+		}); err != nil {
+			s.logger.Warn("create retry attempt failed", "submissionId", subID, "error", err)
+		}
 	}
 	return nil
 }
@@ -307,13 +311,15 @@ func (s *RecoveryService) RepublishStaleQueuedAttempts(ctx context.Context) erro
 		return err
 	}
 	for _, attemptID := range ids {
-		_ = mysql.WithTx(ctx, s.db, func(tx *sqlx.Tx) error {
+		if err := mysql.WithTx(ctx, s.db, func(tx *sqlx.Tx) error {
 			now, err := mysql.NowUTC(ctx, tx)
 			if err != nil {
 				return err
 			}
 			return s.repo.RepublishOutboxForAttempt(ctx, tx, attemptID, now)
-		})
+		}); err != nil {
+			s.logger.Warn("republish stale queued attempt failed", "attemptId", attemptID, "error", err)
+		}
 	}
 	return nil
 }

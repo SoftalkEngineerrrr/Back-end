@@ -68,7 +68,10 @@ type PublicProblemDetail struct {
 func (s *ProblemService) GetPublic(ctx context.Context, principal *protocol.Principal, problemID uint64) (*PublicProblemDetail, error) {
 	p, err := s.repo.FindProblemByID(ctx, problemID)
 	if err != nil {
-		return nil, protocol.ErrNotFound
+		if errors.Is(err, protocol.ErrNotFound) {
+			return nil, protocol.ErrNotFound
+		}
+		return nil, fmt.Errorf("find problem: %w", err)
 	}
 	isOwnerOrAdmin := principal != nil && (principal.Role == protocol.RoleAdmin || (principal.Role == protocol.RoleTeacher && p.OwnerID == principal.UserID))
 	if !isOwnerOrAdmin && (p.Visibility != protocol.VisibilityPublic || p.Status != protocol.ProblemActive || p.CurrentVersionID == nil) {
@@ -107,7 +110,10 @@ func (s *ProblemService) GetPublicDetail(ctx context.Context, principal *protoco
 	if raw.CurrentVersion == nil {
 		return nil, protocol.ErrNotFound
 	}
-	ownerName, _ := s.repo.FindOwnerDisplayName(ctx, raw.Problem.OwnerID)
+	ownerName, err := s.repo.FindOwnerDisplayName(ctx, raw.Problem.OwnerID)
+	if err != nil && !errors.Is(err, protocol.ErrNotFound) {
+		return nil, fmt.Errorf("find owner display name: %w", err)
+	}
 	samples := make([]SampleCaseDTO, 0, len(raw.Samples))
 	for _, tc := range raw.Samples {
 		if !tc.IsSample {
@@ -171,7 +177,10 @@ func canManageProblem(actor *protocol.Principal, p *Problem) bool {
 func (s *ProblemService) GetVersionDraft(ctx context.Context, teacher *protocol.Principal, versionID uint64) (*ProblemVersionDraftDTO, error) {
 	v, p, err := s.repo.FindVersionByID(ctx, versionID)
 	if err != nil {
-		return nil, protocol.ErrNotFound
+		if errors.Is(err, protocol.ErrNotFound) {
+			return nil, protocol.ErrNotFound
+		}
+		return nil, fmt.Errorf("find version: %w", err)
 	}
 	if !canManageProblem(teacher, p) {
 		return nil, protocol.ErrNotFound
@@ -201,7 +210,11 @@ func (s *ProblemService) buildVersionDraftDTO(ctx context.Context, p *Problem, v
 	if v.ValidationSubmissionID != nil {
 		idStr := strconv.FormatUint(*v.ValidationSubmissionID, 10)
 		valSubID = &idStr
-		valNote, _ = s.repo.FindValidationNote(ctx, *v.ValidationSubmissionID)
+		note, err := s.repo.FindValidationNote(ctx, *v.ValidationSubmissionID)
+		if err != nil && !errors.Is(err, protocol.ErrNotFound) {
+			return nil, fmt.Errorf("find validation note: %w", err)
+		}
+		valNote = note
 	}
 	var readyAt *time.Time
 	if v.ReadyAt != nil {
@@ -281,7 +294,10 @@ func (s *ProblemService) ForkVersion(ctx context.Context, teacher *protocol.Prin
 	err := mysql.WithTx(ctx, s.db, func(tx *sqlx.Tx) error {
 		p, err := s.repo.LockProblemByID(ctx, tx, problemID)
 		if err != nil {
-			return protocol.ErrNotFound
+			if errors.Is(err, protocol.ErrNotFound) {
+				return protocol.ErrNotFound
+			}
+			return fmt.Errorf("lock problem: %w", err)
 		}
 		if !canManageProblem(teacher, p) {
 			return protocol.ErrNotFound
@@ -290,11 +306,20 @@ func (s *ProblemService) ForkVersion(ctx context.Context, teacher *protocol.Prin
 		if sourceVersionID == 0 {
 			src, err = s.repo.FindLatestVersionByProblemID(ctx, tx, problemID)
 			if err != nil {
-				return protocol.ErrNotFound
+				if errors.Is(err, protocol.ErrNotFound) {
+					return protocol.ErrNotFound
+				}
+				return fmt.Errorf("find latest version: %w", err)
 			}
 		} else {
 			src, _, err = s.repo.FindVersionByID(ctx, sourceVersionID)
-			if err != nil || src.ProblemID != problemID {
+			if err != nil {
+				if errors.Is(err, protocol.ErrNotFound) {
+					return protocol.ErrNotFound
+				}
+				return fmt.Errorf("find source version: %w", err)
+			}
+			if src.ProblemID != problemID {
 				return protocol.ErrNotFound
 			}
 		}
@@ -321,7 +346,10 @@ func (s *ProblemService) UpdateDraftVersion(ctx context.Context, teacher *protoc
 	return mysql.WithTx(ctx, s.db, func(tx *sqlx.Tx) error {
 		v, p, err := s.repo.LockVersionByID(ctx, tx, versionID)
 		if err != nil {
-			return protocol.ErrNotFound
+			if errors.Is(err, protocol.ErrNotFound) {
+				return protocol.ErrNotFound
+			}
+			return fmt.Errorf("lock version: %w", err)
 		}
 		if !canManageProblem(teacher, p) {
 			return protocol.ErrNotFound
@@ -384,7 +412,10 @@ func (s *ProblemService) UploadTestCase(
 	err = mysql.WithTx(ctx, s.db, func(tx *sqlx.Tx) error {
 		v, p, err := s.repo.LockVersionByID(ctx, tx, versionID)
 		if err != nil {
-			return protocol.ErrNotFound
+			if errors.Is(err, protocol.ErrNotFound) {
+				return protocol.ErrNotFound
+			}
+			return fmt.Errorf("lock version: %w", err)
 		}
 		if !canManageProblem(teacher, p) {
 			return protocol.ErrNotFound
@@ -442,7 +473,10 @@ func (s *ProblemService) UploadTestCaseSide(
 	err = mysql.WithTx(ctx, s.db, func(tx *sqlx.Tx) error {
 		v, p, err := s.repo.LockVersionByID(ctx, tx, versionID)
 		if err != nil {
-			return protocol.ErrNotFound
+			if errors.Is(err, protocol.ErrNotFound) {
+				return protocol.ErrNotFound
+			}
+			return fmt.Errorf("lock version: %w", err)
 		}
 		if !canManageProblem(teacher, p) {
 			return protocol.ErrNotFound
@@ -493,13 +527,22 @@ func (s *ProblemService) PublishProblem(ctx context.Context, teacher *protocol.P
 	return mysql.WithTx(ctx, s.db, func(tx *sqlx.Tx) error {
 		p, err := s.repo.LockProblemByID(ctx, tx, problemID)
 		if err != nil {
-			return protocol.ErrNotFound
+			if errors.Is(err, protocol.ErrNotFound) {
+				return protocol.ErrNotFound
+			}
+			return fmt.Errorf("lock problem: %w", err)
 		}
 		if !canManageProblem(teacher, p) {
 			return protocol.ErrNotFound
 		}
 		v, _, err := s.repo.LockVersionByID(ctx, tx, versionID)
-		if err != nil || v.ProblemID != problemID {
+		if err != nil {
+			if errors.Is(err, protocol.ErrNotFound) {
+				return protocol.ErrNotFound
+			}
+			return fmt.Errorf("lock version: %w", err)
+		}
+		if v.ProblemID != problemID {
 			return protocol.ErrNotFound
 		}
 		if v.Status != protocol.VersionReady {
@@ -547,7 +590,10 @@ func (s *ReferenceValidationService) ValidateVersion(ctx context.Context, teache
 	err := mysql.WithTx(ctx, s.db, func(tx *sqlx.Tx) error {
 		v, p, err := s.repo.LockVersionByID(ctx, tx, versionID)
 		if err != nil {
-			return protocol.ErrNotFound
+			if errors.Is(err, protocol.ErrNotFound) {
+				return protocol.ErrNotFound
+			}
+			return fmt.Errorf("lock version: %w", err)
 		}
 		if !canManageProblem(teacher, p) {
 			return protocol.ErrNotFound

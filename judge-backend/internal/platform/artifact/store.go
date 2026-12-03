@@ -62,10 +62,12 @@ func (s *LocalFSStore) PutTemp(_ context.Context, r io.Reader, maxBytes int64) (
 	limited := io.LimitReader(r, maxBytes+1)
 	n, err := io.Copy(io.MultiWriter(f, hasher), limited)
 	if err != nil {
+		// 写入失败尽力清理临时文件，保留原始 IO 错误。
 		_ = os.Remove(tempPath)
 		return "", 0, "", fmt.Errorf("write temp artifact: %w", err)
 	}
 	if n > maxBytes {
+		// 超限尽力清理临时文件，返回明确超限错误。
 		_ = os.Remove(tempPath)
 		return "", 0, "", fmt.Errorf("artifact exceeds max bytes %d", maxBytes)
 	}
@@ -88,12 +90,14 @@ func (s *LocalFSStore) CommitFromTemp(_ context.Context, tempKey, contentHash st
 		return "", fmt.Errorf("create object subdir: %w", err)
 	}
 	if _, err := os.Stat(destPath); err == nil {
+		// 内容寻址去重命中，清理冗余临时文件（失败由 CleanupOrphanTemp 兜底）。
 		_ = os.Remove(tempPath)
 		return objectKey, nil
 	}
 	if err := os.Rename(tempPath, destPath); err != nil {
 		return "", fmt.Errorf("commit artifact: %w", err)
 	}
+	// 设置只读权限属防御加固，不阻断已落盘的内容寻址提交。
 	_ = os.Chmod(destPath, 0o440)
 	return objectKey, nil
 }
@@ -126,6 +130,7 @@ func (s *LocalFSStore) CleanupOrphanTemp(ctx context.Context, olderThan time.Dur
 			continue
 		}
 		if info.ModTime().UTC().Before(cutoff) {
+			// 孤立临时文件可能已被并发请求移除，单文件删除失败跳过并在下轮重试。
 			_ = os.Remove(filepath.Join(s.tempDir, entry.Name()))
 		}
 	}

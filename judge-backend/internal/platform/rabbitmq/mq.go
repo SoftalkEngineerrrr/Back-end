@@ -73,15 +73,18 @@ func (c *Client) ensurePublishChannel() error {
 	}
 	ch, err := conn.Channel()
 	if err != nil {
+		// 初始化失败清理连接，主错误已返回。
 		_ = conn.Close()
 		return fmt.Errorf("open channel: %w", err)
 	}
 	if _, err := ch.QueueDeclare(c.cfg.QueueName, true, false, false, false, nil); err != nil {
+		// 初始化失败清理通道与连接，主错误已返回。
 		_ = ch.Close()
 		_ = conn.Close()
 		return fmt.Errorf("declare durable queue: %w", err)
 	}
 	if err := ch.Confirm(false); err != nil {
+		// 初始化失败清理通道与连接，主错误已返回。
 		_ = ch.Close()
 		_ = conn.Close()
 		return fmt.Errorf("enable publisher confirm: %w", err)
@@ -193,12 +196,16 @@ func (c *Client) consumeOnce(ctx context.Context, handler func(context.Context, 
 			var msg protocol.OutboxMessage
 			if err := json.Unmarshal(d.Body, &msg); err != nil {
 				c.logger.Error("invalid outbox message payload, rejecting without requeue", "error", err)
-				_ = d.Reject(false)
+				if rerr := d.Reject(false); rerr != nil {
+					c.logger.Warn("reject invalid delivery failed", "error", rerr)
+				}
 				continue
 			}
 			if err := handler(ctx, msg); err != nil {
 				// 内部 API 不可用或槽位异常时延迟重投，避免紧密重试（§4.8.3）
-				_ = d.Nack(false, true)
+				if nerr := d.Nack(false, true); nerr != nil {
+					c.logger.Warn("nack delivery failed", "error", nerr)
+				}
 				continue
 			}
 			if err := d.Ack(false); err != nil {
@@ -213,7 +220,9 @@ func (c *Client) Close() error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.pubCh != nil {
-		_ = c.pubCh.Close()
+		if err := c.pubCh.Close(); err != nil && c.logger != nil {
+			c.logger.Warn("close rabbitmq publish channel failed", "error", err)
+		}
 		c.pubCh = nil
 	}
 	if c.conn != nil {

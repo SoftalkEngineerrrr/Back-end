@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"time"
 
@@ -65,7 +66,10 @@ func (s *IdentityService) Login(ctx context.Context, username, password string) 
 	norm := NormalizeUsername(username)
 	u, err := s.users.FindByUsername(ctx, norm)
 	if err != nil {
-		return nil, fmt.Errorf("%w: invalid credentials", protocol.ErrUnauthorized)
+		if errors.Is(err, protocol.ErrNotFound) {
+			return nil, fmt.Errorf("%w: invalid credentials", protocol.ErrUnauthorized)
+		}
+		return nil, fmt.Errorf("find user by username: %w", err)
 	}
 	if !u.IsActive() {
 		return nil, fmt.Errorf("%w: invalid credentials", protocol.ErrUnauthorized)
@@ -149,7 +153,13 @@ func (s *IdentityService) Authenticate(ctx context.Context, rawToken string) (*A
 	}
 	tokenHash := HashSessionToken(rawToken)
 	sess, u, err := s.sessions.FindValidByTokenHash(ctx, tokenHash, dbNow)
-	if err != nil || !sess.IsValid(dbNow) || !u.IsActive() {
+	if err != nil {
+		if errors.Is(err, protocol.ErrNotFound) {
+			return nil, protocol.ErrUnauthorized
+		}
+		return nil, fmt.Errorf("find valid session: %w", err)
+	}
+	if !sess.IsValid(dbNow) || !u.IsActive() {
 		return nil, protocol.ErrUnauthorized
 	}
 	return &AuthPrincipal{

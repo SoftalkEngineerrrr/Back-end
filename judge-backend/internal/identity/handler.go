@@ -2,6 +2,7 @@ package identity
 
 import (
 	"context"
+	"log/slog"
 	"net/http"
 	"strconv"
 	"time"
@@ -79,8 +80,10 @@ func (h *AuthHandler) Login(c *gin.Context) {
 // Logout 处理 POST /api/v1/auth/logout。
 func (h *AuthHandler) Logout(c *gin.Context) {
 	if raw, err := c.Cookie(SessionCookieName); err == nil && raw != "" {
-		// 会话撤销失败仍清理浏览器 Cookie，避免用户被困在登录态。
-		_ = h.svc.Logout(c.Request.Context(), raw)
+		if err := h.svc.Logout(c.Request.Context(), raw); err != nil {
+			// 会话撤销失败记录日志但仍清理浏览器 Cookie，避免用户被困在登录态。
+			slog.Warn("revoke session during logout failed", "requestId", logging.RequestIDFromContext(c.Request.Context()), "error", err)
+		}
 	}
 	c.SetSameSite(http.SameSiteLaxMode)
 	c.SetCookie(SessionCookieName, "", -1, "/", "", h.cookieSecure, true)

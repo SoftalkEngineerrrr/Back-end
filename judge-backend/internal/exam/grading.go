@@ -2,6 +2,7 @@ package exam
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -39,7 +40,13 @@ func (s *GradingService) PreviewGrades(ctx context.Context, teacher *protocol.Pr
 		return nil, err
 	}
 	e, err := s.exams.FindExamByID(ctx, examID)
-	if err != nil || !canManageExamOwner(teacher, e.OwnerID) {
+	if err != nil {
+		if errors.Is(err, protocol.ErrNotFound) {
+			return nil, protocol.ErrNotFound
+		}
+		return nil, fmt.Errorf("find exam: %w", err)
+	}
+	if !canManageExamOwner(teacher, e.OwnerID) {
 		return nil, protocol.ErrNotFound
 	}
 	pendingIDs, err := s.subRead.ListPendingSubmissionIDsByExam(ctx, s.db, examID)
@@ -96,7 +103,13 @@ func (s *GradingService) PublishGrades(ctx context.Context, teacher *protocol.Pr
 			return err
 		}
 		e, err := s.exams.LockExamByID(ctx, tx, examID)
-		if err != nil || !canManageExamOwner(teacher, e.OwnerID) {
+		if err != nil {
+			if errors.Is(err, protocol.ErrNotFound) {
+				return protocol.ErrNotFound
+			}
+			return fmt.Errorf("lock exam: %w", err)
+		}
+		if !canManageExamOwner(teacher, e.OwnerID) {
 			return protocol.ErrNotFound
 		}
 		if err := s.checkPublishPreconditions(ctx, tx, e, dbNow); err != nil {
@@ -166,10 +179,16 @@ func (s *GradingService) checkPublishPreconditions(ctx context.Context, tx *sqlx
 func (s *GradingService) GetMyGrade(ctx context.Context, student *protocol.Principal, examID uint64) (*MyGradeDTO, error) {
 	e, err := s.exams.FindExamByID(ctx, examID)
 	if err != nil {
-		return nil, protocol.ErrNotFound
+		if errors.Is(err, protocol.ErrNotFound) {
+			return nil, protocol.ErrNotFound
+		}
+		return nil, fmt.Errorf("find exam: %w", err)
 	}
 	ok, err := s.exams.IsExamMember(ctx, s.db, examID, student.UserID)
-	if err != nil || !ok {
+	if err != nil {
+		return nil, fmt.Errorf("check exam member: %w", err)
+	}
+	if !ok {
 		return nil, protocol.ErrNotFound
 	}
 	itemDetails, err := s.exams.ListPaperItemDetails(ctx, s.db, e.PaperID)
@@ -235,7 +254,10 @@ func buildMemberGradeRows(
 	}
 	rows := make([]StudentGradeRowDTO, 0, len(members))
 	for _, m := range members {
-		uid, _ := strconv.ParseUint(m.UserID, 10, 64)
+		uid, err := strconv.ParseUint(m.UserID, 10, 64)
+		if err != nil {
+			continue
+		}
 		st := statByUser[uid]
 		var totalPtr *float64
 		if rec, ok := recByUser[uid]; ok {
@@ -356,7 +378,10 @@ func utcTimePtr(t *time.Time) *time.Time {
 // parseScoreCents 将 DECIMAL(8,2) 字符串转为整数分，避免 float64（对应 §4.2）。
 func parseScoreCents(s string) int64 {
 	parts := strings.SplitN(strings.TrimSpace(s), ".", 2)
-	whole, _ := strconv.ParseInt(parts[0], 10, 64)
+	whole, err := strconv.ParseInt(parts[0], 10, 64)
+	if err != nil {
+		return 0
+	}
 	var frac int64
 	if len(parts) == 2 {
 		f := parts[1]
@@ -365,7 +390,14 @@ func parseScoreCents(s string) int64 {
 		} else if len(f) > 2 {
 			f = f[:2]
 		}
-		frac, _ = strconv.ParseInt(f, 10, 64)
+		parsedFrac, err := strconv.ParseInt(f, 10, 64)
+		if err != nil {
+			return 0
+		}
+		frac = parsedFrac
+	}
+	if whole < 0 {
+		return whole*100 - frac
 	}
 	return whole*100 + frac
 }

@@ -207,7 +207,10 @@ func NewAuthorizedQueryService(repo SubmissionRepository, artifacts artifact.Sto
 func (s *AuthorizedQueryService) QuerySubmission(ctx context.Context, principal *protocol.Principal, submissionID uint64) (*SubmissionView, error) {
 	rec, err := s.repo.FindViewDetail(ctx, submissionID)
 	if err != nil {
-		return nil, protocol.ErrNotFound
+		if errors.Is(err, protocol.ErrNotFound) {
+			return nil, protocol.ErrNotFound
+		}
+		return nil, fmt.Errorf("find submission detail: %w", err)
 	}
 	isOwner := rec.UserID == principal.UserID
 	isExamTeacher := principal.Role == protocol.RoleTeacher && rec.ExamOwnerID != nil && *rec.ExamOwnerID == principal.UserID
@@ -396,7 +399,9 @@ func (p *OutboxPublisher) PublishOnce(ctx context.Context) {
 		if err := p.mq.Publish(ctx, msg); err != nil {
 			p.logger.Warn("outbox publish failed, rescheduling", "eventId", ev.ID, "attemptId", ev.JudgeAttemptID, "error", err)
 			nextAt := dbNow.Add(5 * time.Second)
-			_ = p.repo.RescheduleOnError(ctx, ev.ID, token, nextAt)
+			if rerr := p.repo.RescheduleOnError(ctx, ev.ID, token, nextAt); rerr != nil {
+				p.logger.Warn("outbox reschedule failed", "eventId", ev.ID, "error", rerr)
+			}
 			continue
 		}
 		sentAt, err := mysql.NowUTC(ctx, p.db)

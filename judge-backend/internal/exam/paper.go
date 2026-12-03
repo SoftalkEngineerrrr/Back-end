@@ -2,6 +2,7 @@ package exam
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -51,7 +52,13 @@ func (s *ExamService) ListPapers(ctx context.Context, actor *protocol.Principal,
 // GetPaperDetail 返回试卷详情及题项列表（对应 GET /teacher/papers/{id}）。
 func (s *ExamService) GetPaperDetail(ctx context.Context, actor *protocol.Principal, paperID uint64) (*PaperDetailDTO, error) {
 	p, err := s.repo.FindPaperByID(ctx, paperID)
-	if err != nil || !canManageExamOwner(actor, p.OwnerID) {
+	if err != nil {
+		if errors.Is(err, protocol.ErrNotFound) {
+			return nil, protocol.ErrNotFound
+		}
+		return nil, fmt.Errorf("find paper: %w", err)
+	}
+	if !canManageExamOwner(actor, p.OwnerID) {
 		return nil, protocol.ErrNotFound
 	}
 	items, err := s.repo.ListPaperItemDetails(ctx, s.db, paperID)
@@ -103,7 +110,13 @@ func (s *ExamService) UpdatePaperItems(ctx context.Context, teacher *protocol.Pr
 	}
 	return mysql.WithTx(ctx, s.db, func(tx *sqlx.Tx) error {
 		p, err := s.repo.LockPaperByID(ctx, tx, paperID)
-		if err != nil || !canManageExamOwner(teacher, p.OwnerID) {
+		if err != nil {
+			if errors.Is(err, protocol.ErrNotFound) {
+				return protocol.ErrNotFound
+			}
+			return fmt.Errorf("lock paper: %w", err)
+		}
+		if !canManageExamOwner(teacher, p.OwnerID) {
 			return protocol.ErrNotFound
 		}
 		if p.Status != protocol.PaperDraft {

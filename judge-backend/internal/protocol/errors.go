@@ -75,13 +75,15 @@ func MapErrorToHTTP(err error) (status int, code, message string, retryAfter int
 	case errors.Is(err, ErrIdempotencyConflict):
 		return http.StatusConflict, "IDEMPOTENCY_CONFLICT", "idempotency key reused with different payload", 0
 	case errors.Is(err, ErrExamNotActive):
-		return http.StatusConflict, "EXAM_NOT_ACTIVE", err.Error(), 0
+		return http.StatusConflict, "EXAM_NOT_ACTIVE", ErrExamNotActive.Error(), 0
 	case errors.Is(err, ErrSystemErrorBlocksPublish):
-		return http.StatusConflict, "PUBLISH_BLOCKED", err.Error(), 0
-	case errors.Is(err, ErrConflict), errors.Is(err, ErrInvalidTransition):
-		return http.StatusConflict, "CONFLICT", err.Error(), 0
+		return http.StatusConflict, "PUBLISH_BLOCKED", ErrSystemErrorBlocksPublish.Error(), 0
+	case errors.Is(err, ErrInvalidTransition):
+		return http.StatusConflict, "CONFLICT", ErrInvalidTransition.Error(), 0
+	case errors.Is(err, ErrConflict):
+		return http.StatusConflict, "CONFLICT", ErrConflict.Error(), 0
 	case errors.Is(err, ErrValidation):
-		return http.StatusUnprocessableEntity, "VALIDATION_ERROR", err.Error(), 0
+		return http.StatusUnprocessableEntity, "VALIDATION_ERROR", ErrValidation.Error(), 0
 	case errors.Is(err, ErrRateLimited):
 		return http.StatusTooManyRequests, "RATE_LIMITED", "too many pending submissions or requests", 2
 	case errors.Is(err, ErrCapacityExceeded):

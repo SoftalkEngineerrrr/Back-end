@@ -70,7 +70,11 @@ func (r *Repository) ClaimAttempt(ctx context.Context, tx *sqlx.Tx, attemptID ui
 	if err != nil {
 		return nil, err
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
+	n, err := res.RowsAffected()
+	if err != nil {
+		return nil, err
+	}
+	if n == 0 {
 		return nil, protocol.ErrConflict
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE submission SET status = 'RUNNING', updated_at = ? WHERE id = ? AND active_attempt_id = ?`,
@@ -134,7 +138,10 @@ func (r *Repository) ExtendLease(ctx context.Context, attemptID uint64, tokenHas
 	if err != nil {
 		return false, err
 	}
-	n, _ := res.RowsAffected()
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
 	return n > 0, nil
 }
 
@@ -148,7 +155,10 @@ func (r *Repository) UpdatePhase(ctx context.Context, attemptID uint64, tokenHas
 	if err != nil {
 		return false, err
 	}
-	n, _ := res.RowsAffected()
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
 	return n > 0, nil
 }
 

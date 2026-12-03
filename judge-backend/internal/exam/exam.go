@@ -3,6 +3,7 @@ package exam
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"strconv"
@@ -34,7 +35,13 @@ func (s *ExamService) CreateExam(ctx context.Context, teacher *protocol.Principa
 	}
 	err := mysql.WithTx(ctx, s.db, func(tx *sqlx.Tx) error {
 		p, err := s.repo.LockPaperByID(ctx, tx, paperID)
-		if err != nil || !canManageExamOwner(teacher, p.OwnerID) {
+		if err != nil {
+			if errors.Is(err, protocol.ErrNotFound) {
+				return protocol.ErrNotFound
+			}
+			return fmt.Errorf("lock paper: %w", err)
+		}
+		if !canManageExamOwner(teacher, p.OwnerID) {
 			return protocol.ErrNotFound
 		}
 		id, err := s.repo.CreateExam(ctx, tx, e)
@@ -54,7 +61,13 @@ func (s *ExamService) GetExamDraft(ctx context.Context, actor *protocol.Principa
 		return nil, err
 	}
 	e, err := s.repo.FindExamByID(ctx, examID)
-	if err != nil || !canManageExamOwner(actor, e.OwnerID) {
+	if err != nil {
+		if errors.Is(err, protocol.ErrNotFound) {
+			return nil, protocol.ErrNotFound
+		}
+		return nil, fmt.Errorf("find exam: %w", err)
+	}
+	if !canManageExamOwner(actor, e.OwnerID) {
 		return nil, protocol.ErrNotFound
 	}
 	paperTitle, _, _, err := s.repo.FindExamMeta(ctx, examID)
@@ -87,7 +100,13 @@ func (s *ExamService) CheckExamPublish(ctx context.Context, actor *protocol.Prin
 		return nil, err
 	}
 	e, err := s.repo.FindExamByID(ctx, examID)
-	if err != nil || !canManageExamOwner(actor, e.OwnerID) {
+	if err != nil {
+		if errors.Is(err, protocol.ErrNotFound) {
+			return nil, protocol.ErrNotFound
+		}
+		return nil, fmt.Errorf("find exam: %w", err)
+	}
+	if !canManageExamOwner(actor, e.OwnerID) {
 		return nil, protocol.ErrNotFound
 	}
 	issues := collectExamStateAndScheduleIssues(e, dbNow)
@@ -180,7 +199,13 @@ func (s *ExamService) SetExamMembers(ctx context.Context, teacher *protocol.Prin
 	}
 	return mysql.WithTx(ctx, s.db, func(tx *sqlx.Tx) error {
 		e, err := s.repo.LockExamByID(ctx, tx, examID)
-		if err != nil || !canManageExamOwner(teacher, e.OwnerID) {
+		if err != nil {
+			if errors.Is(err, protocol.ErrNotFound) {
+				return protocol.ErrNotFound
+			}
+			return fmt.Errorf("lock exam: %w", err)
+		}
+		if !canManageExamOwner(teacher, e.OwnerID) {
 			return protocol.ErrNotFound
 		}
 		if e.State != protocol.ExamDraft {
@@ -198,7 +223,13 @@ func (s *ExamService) PublishExam(ctx context.Context, teacher *protocol.Princip
 			return err
 		}
 		e, err := s.repo.LockExamByID(ctx, tx, examID)
-		if err != nil || !canManageExamOwner(teacher, e.OwnerID) {
+		if err != nil {
+			if errors.Is(err, protocol.ErrNotFound) {
+				return protocol.ErrNotFound
+			}
+			return fmt.Errorf("lock exam: %w", err)
+		}
+		if !canManageExamOwner(teacher, e.OwnerID) {
 			return protocol.ErrNotFound
 		}
 		if e.State != protocol.ExamDraft {
@@ -211,7 +242,13 @@ func (s *ExamService) PublishExam(ctx context.Context, teacher *protocol.Princip
 			return fmt.Errorf("%w: start_at must be in the future when publishing", protocol.ErrConflict)
 		}
 		p, err := s.repo.LockPaperByID(ctx, tx, e.PaperID)
-		if err != nil || !canManageExamOwner(teacher, p.OwnerID) {
+		if err != nil {
+			if errors.Is(err, protocol.ErrNotFound) {
+				return protocol.ErrNotFound
+			}
+			return fmt.Errorf("lock paper: %w", err)
+		}
+		if !canManageExamOwner(teacher, p.OwnerID) {
 			return protocol.ErrNotFound
 		}
 		total, distinctProblems, readyCount, err := s.repo.CountDistinctProblemsInPaper(ctx, tx, p.ID)
@@ -258,7 +295,13 @@ func (s *ExamService) CancelExam(ctx context.Context, teacher *protocol.Principa
 			return err
 		}
 		e, err := s.repo.LockExamByID(ctx, tx, examID)
-		if err != nil || !canManageExamOwner(teacher, e.OwnerID) {
+		if err != nil {
+			if errors.Is(err, protocol.ErrNotFound) {
+				return protocol.ErrNotFound
+			}
+			return fmt.Errorf("lock exam: %w", err)
+		}
+		if !canManageExamOwner(teacher, e.OwnerID) {
 			return protocol.ErrNotFound
 		}
 		if !e.CanCancel(dbNow) {
@@ -295,7 +338,10 @@ func (s *ExamService) GetExamDetail(ctx context.Context, principal *protocol.Pri
 	}
 	e, err := s.repo.FindExamByID(ctx, examID)
 	if err != nil {
-		return nil, protocol.ErrNotFound
+		if errors.Is(err, protocol.ErrNotFound) {
+			return nil, protocol.ErrNotFound
+		}
+		return nil, fmt.Errorf("find exam: %w", err)
 	}
 	isOwnerOrAdmin := canManageExamOwner(principal, e.OwnerID)
 	isMember, err := s.repo.IsExamMember(ctx, s.db, examID, principal.UserID)
@@ -382,10 +428,16 @@ func (s *ExamService) EnterExam(ctx context.Context, principal *protocol.Princip
 		}
 		e, err := s.repo.FindExamByID(ctx, examID)
 		if err != nil {
-			return protocol.ErrNotFound
+			if errors.Is(err, protocol.ErrNotFound) {
+				return protocol.ErrNotFound
+			}
+			return fmt.Errorf("find exam: %w", err)
 		}
 		isMember, err := s.repo.IsExamMember(ctx, tx, examID, principal.UserID)
-		if err != nil || !isMember {
+		if err != nil {
+			return fmt.Errorf("check exam member: %w", err)
+		}
+		if !isMember {
 			return protocol.ErrForbidden
 		}
 		eff = e.EffectiveState(dbNow)
@@ -410,11 +462,17 @@ func (s *ExamService) GetExamProblemView(ctx context.Context, principal *protoco
 	}
 	e, err := s.repo.FindExamByID(ctx, examID)
 	if err != nil {
-		return nil, protocol.ErrNotFound
+		if errors.Is(err, protocol.ErrNotFound) {
+			return nil, protocol.ErrNotFound
+		}
+		return nil, fmt.Errorf("find exam: %w", err)
 	}
 	if !canManageExamOwner(principal, e.OwnerID) {
 		isMember, err := s.repo.IsExamMember(ctx, s.db, examID, principal.UserID)
-		if err != nil || !isMember {
+		if err != nil {
+			return nil, fmt.Errorf("check exam member: %w", err)
+		}
+		if !isMember {
 			return nil, protocol.ErrNotFound
 		}
 		eff := e.EffectiveState(dbNow)

@@ -124,7 +124,10 @@ func (r *Repository) ListPaperItemDetails(ctx context.Context, ext sqlx.QueryerC
 	}
 	out := make([]exam.PaperItemDetailDTO, 0, len(rows))
 	for _, row := range rows {
-		fs, _ := strconv.ParseFloat(row.FullScore, 64)
+		fs, err := strconv.ParseFloat(row.FullScore, 64)
+		if err != nil {
+			return nil, fmt.Errorf("parse paper item full_score %q: %w", row.FullScore, err)
+		}
 		out = append(out, exam.PaperItemDetailDTO{
 			ProblemVersionID: strconv.FormatUint(row.ProblemVersionID, 10),
 			ProblemID:        strconv.FormatUint(row.ProblemID, 10),
@@ -380,7 +383,10 @@ func (r *Repository) ListExamProblemsForViewer(ctx context.Context, examID, user
 	}
 	out := make([]exam.ExamProblemSummaryDTO, 0, len(rows))
 	for _, row := range rows {
-		fs, _ := strconv.ParseFloat(row.FullScore, 64)
+		fs, err := strconv.ParseFloat(row.FullScore, 64)
+		if err != nil {
+			return nil, fmt.Errorf("parse exam problem full_score %q: %w", row.FullScore, err)
+		}
 		out = append(out, exam.ExamProblemSummaryDTO{
 			ProblemID:       strconv.FormatUint(row.ProblemID, 10),
 			Ordinal:         row.Ordinal,

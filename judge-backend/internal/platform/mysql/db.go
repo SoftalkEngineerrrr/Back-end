@@ -34,6 +34,7 @@ func NewDB(ctx context.Context, cfg Config) (*sqlx.DB, error) {
 		db.SetConnMaxLifetime(cfg.ConnMaxLifetime)
 	}
 	if _, err := db.ExecContext(ctx, "SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED"); err != nil {
+		// 初始化失败关闭连接池，主错误已返回。
 		_ = db.Close()
 		return nil, fmt.Errorf("set isolation level: %w", err)
 	}
@@ -48,10 +49,12 @@ func WithTx(ctx context.Context, db *sqlx.DB, fn func(tx *sqlx.Tx) error) (err e
 	}
 	defer func() {
 		if p := recover(); p != nil {
+			// panic 回滚属收尾动作，继续向上传播原始 panic。
 			_ = tx.Rollback()
 			panic(p)
 		}
 		if err != nil {
+			// 业务错误回滚属收尾动作，保留原始业务错误返回给调用方。
 			_ = tx.Rollback()
 		}
 	}()
