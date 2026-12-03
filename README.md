@@ -35,8 +35,10 @@ Back-end/
     │   └── worker/               # 队列消费槽位控制、评测编排、输出比对与多语言受限执行器
     ├── migrations/               # MySQL 8.4 初始化 Schema 脚本（16 张表）
     ├── tests/integration/        # 真实 MySQL + RabbitMQ 全链路集成与故障恢复测试
-    └── docs/                     # 后端框架、子模块设计报告与规则编号对照表
+    └── docs/                     # 后端框架、子模块设计报告与规则编号对照表（见 judge-backend/docs/RULES_INDEX.md）
 ```
+
+> 代码注释中引用的业务规则与设计编号（如 `BR-01`、`UC-04`、`ADR-02`、`§4.8.3`、`S01` 等）均可查阅 [规则与章节编号对照表](judge-backend/docs/RULES_INDEX.md)。
 
 ## 环境变量总表
 
