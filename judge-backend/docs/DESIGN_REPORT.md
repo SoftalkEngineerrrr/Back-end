@@ -105,7 +105,7 @@
 
 - `AuthHandler`：`Login`（设置 `HttpOnly`、`SameSite=Lax` Cookie）、`Logout`、`Me`、`AuthMiddleware`、`CSRFMiddleware`、`RequireRoles`（§4.7、§6.1）。
 - `AdminUserHandler`：`CreateUser`、`UpdateUserStatus`（§6.1）。
-- `RespondError`：全项目统一的 Gin 错误响应出口（§6.1）。
+- `internal/httpx`（`RespondError`、`PrincipalFromGin`、`ParsePage`、`PathUint64`）：全项目统一的 Gin 错误响应、分页归一化、路径参数解析与中性主体读写出口（§6.1），解除其他业务模块对 `identity` 包的依赖。
 - `mysql.Repository` 与 `SessionRepoAdapter`：实现 `UserRepository` 与 `SessionRepository`。
 
 ---
@@ -158,7 +158,7 @@
 - `ExamRepository`：封装试卷草稿编辑与封存、考试创建与成员替换、进入考试幂等 `UpsertExamRecordOnEnter`、补建缺考记录 `InsertMissingExamRecords` 与发布成绩关考 `CloseExamWithGrades`。
 - `SubmissionQueryRepository`（`CountPendingByExam`, `ListSystemErrorIDsByExam`, `ListAcceptedRecordItems`）：为 `GradingService` 提供只读聚合窄接口，解耦 `exam` 与 `submission` 模块（§4.7、§5.4）。
 
-### 6.3 `internal/exam/service.go`
+### 6.3 `internal/exam/paper.go`、`exam.go` 与 `grading.go`
 
 | 服务与方法 | 含义 | 严格参考 | 设计理由 |
 | :--- | :--- | :--- | :--- |
@@ -166,7 +166,7 @@
 | `ExamService.CreateExam` / `SetExamMembers` | 创建草稿考试并绑定受信任环境摘要与考生名单 | UC-06、§5.3.8–5.3.9 | 禁止客户端指定编译环境或反馈策略 |
 | `ExamService.PublishExam` | 锁考试与试卷，校验题项去重且全 `READY`、名单非空、封存试卷并置 `SCHEDULED` | S03、UC-06 | 在单事务内冻结试卷、名单、时间与环境，确保考试公平基线（BR-04） |
 | `ExamService.CancelExam` | 开考前取消考试并写审计日志 | T01、§6.1 | 开考后禁止取消，需审计留痕 |
-| `ExamService.ListExams` / `GetExam` | 查询本人参与或拥有的考试及服务端时间 | UC-07、§6.1 | 前端倒计时仅做展示校准，未开始不泄露题面 |
+| `ExamService.ListExamSummaries` / `GetExamDetail` | 分页查询本人参与或拥有的考试及服务端时间 | UC-07、§6.1 | 前端倒计时仅做展示校准，未开始不泄露题面 |
 | `ExamService.EnterExam` | 校验名单与已开考状态，幂等创建/复用唯一 `exam_record` | UC-07、S05 | 支持断线重连复用同一考试记录 |
 | `GradingService.PreviewGrades` | 统计待评测数、未解决 `SYSTEM_ERROR` 与当前聚合得分 | UC-08、BR-13 | 为教师发布成绩前提供阻塞项排查依据 |
 | `GradingService.PublishGrades` | 锁考试行，确认无待评测且无 `SYSTEM_ERROR`，补建缺考 0 分记录，按单题全有或全无聚合总分并置 `CLOSED` | S05、BR-09/10/13/14/15 | 防止带系统故障强行发布或发布瞬间并发新增提交（§5.4） |
