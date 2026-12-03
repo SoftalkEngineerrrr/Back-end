@@ -35,3 +35,10 @@
 ### M6 & M7 — 前后端全栈真实联调验证与文档收尾 (2026-12-02)
 - 完成与 `SoftalkEngineerrrr/Front-end` (`feat/backend-integration`, `VITE_USE_MOCK=false`) 的真实全栈浏览器联调（MySQL 8.4 + Go 主应用 + Go Worker `worker-1`），验证学生（C++17 练习 AC 1ms/1.81MB + 考试 Python 3 AC `VERDICT_ONLY`）、教师（题库版本 + 考试成绩汇总）、管理员（运维队列 + 账户管理 + 会话注销落库）三条主链路 0 控制台报错、0 HTTP 5xx；
 - GitHub Actions CI (`#46845904987`) 单元/静态检查与真实 MySQL 8.4 + RabbitMQ 3.13 集成测试全绿通过，同步合入 `main` 主干。
+
+### M8 — 代码清晰度重构、文档纠偏与 OpenAPI 契约补全 (2026-12-03)
+- **构建与部署一致化（P0-3 / P0-6）**：`deploy/Dockerfile.api` 与 `deploy/Dockerfile.worker` 升级至 `golang:1.26-bookworm` 对齐 `go.mod`（`go 1.26.0`）；`TRUSTED_ENV_DIGEST` 默认值统一为 `gcc-12.2-cpp17-c11-py3-java17`；`SANDBOX_MODE` 收敛至 `bootstrap.WorkerConfig`，`cmd/api` 与 `cmd/worker` 统一支持 `LOG_LEVEL`；更新根目录 `README.md` 补齐 Go 版本要求、全量环境变量总表、分离部署、手动迁移、Docker 内执行 `seed`、`make test` 工具链说明与 `nginx.conf` 说明；
+- **设计文档纠偏与规则索引（P0-4 / P3-8）**：修正 `DESIGN_REPORT.md` 与 `judge_worker_report.md` 中关于期望输出位置、内部明文 HTTP（`:8081`）、`isolate` 当前容器状态、4 个命令入口与可配置 `WORKER_SLOTS` 的描述；新增 `judge-backend/docs/RULES_INDEX.md` 映射全部注释规则与章节编号；
+- **模块解耦与结构重构（P3-4 / P3-5）**：新增 `internal/httpx`（`RespondError`、`Principal`、`ParsePage`、`PathUint64`）与 `protocol.Principal`，解除 `problem`/`submission`/`judge`/`exam` 对 `identity` 的依赖并消除重复分页归一化；将 `exam/service.go` 拆分为 `paper.go`/`exam.go`/`grading.go`，拆分 `runWithProcessGroup`/`Judge`/`FindViewDetail` 等超长函数，移除死代码 `computeGradeRows` 与 `ExamService.ListExams`；
+- **错误处理与常量统一（P3-6 / P3-7）**：区分 DB 故障（500）与资源不存在/无权（404），`MapErrorToHTTP` 对验证/冲突错误仅返回哨兵提示而不泄露内部 wrap 链；修复 `submission/mysql/repository.go` 中 `*item.ContentHash` 潜在空指针解引用；收拢魔法数至 `internal/protocol/constants.go` 并统一考试提交窗口及 `allowed_languages` 解析兜底（安全默认仅 `CPP17`）；
+- **单测与 OpenAPI 补全（P3-9）**：新增 `protocol/errors_test.go`、`httpx/httpx_test.go`、`exam/grading_test.go`、`worker/orchestrator_test.go` 及导出方法 Go doc 注释；补全 `contracts/openapi.yaml` 全部 DTO `components/schemas`、查询参数、`/auth/login` 请求体与 6 条 `/internal/v1/attempts/*` 内部评测接口。

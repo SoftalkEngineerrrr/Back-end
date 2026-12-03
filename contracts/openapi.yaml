@@ -1,15 +1,34 @@
 openapi: 3.0.3
 info:
   title: 在线编程评测与考试平台 REST API 契约
-  version: 1.2.0
+  version: 1.3.0
   description: >
-    前后端统一接口契约（严格对齐《系统分析与设计》§6.1–§6.2 及前端 judge-front/src/api/types.ts）。
+    前后端统一接口契约（对齐《系统分析与设计》§6.1–§6.2、Go 后端 DTO 与前端 judge-front/src/api/types.ts）。
     所有主键 ID 使用十进制字符串，所有时间使用带 Z 的 UTC ISO-8601 字符串。
+    公开业务接口挂载在 `/api/v1`（默认 `:8080`）；6 条 `/internal/v1/attempts/*` 内部评测接口仅监听独立内网端口（默认 `:8081`），禁止暴露外网。
 servers:
   - url: /api/v1
-    description: 公开业务 API（同源反代）
-  - url: http://127.0.0.1:8081/internal/v1
-    description: 内部评测执行接口（仅受限内网 Worker 访问）
+    description: 公开业务 API（同源反代至 :8080）
+  - url: http://127.0.0.1:8081
+    description: 内部评测协调服务（仅受限内网 Worker 访问，用于 /internal/v1/attempts/*）
+
+tags:
+  - name: system
+    description: 健康检查
+  - name: auth
+    description: 认证与会话
+  - name: problems
+    description: 公开题库查询
+  - name: submissions
+    description: 代码提交与结果查询
+  - name: exams
+    description: 考生考试与成绩查询
+  - name: teacher
+    description: 教师题库、试卷、考试与阅卷管理
+  - name: admin
+    description: 管理员用户、运维任务与审计日志
+  - name: internal
+    description: 内部评测协调接口（仅独立内网端口 :8081 + Worker Service Token）
 
 components:
   securitySchemes:
@@ -24,7 +43,90 @@ components:
     workerBearer:
       type: http
       scheme: bearer
+      description: Worker 独立服务凭据（WORKER_SERVICE_TOKEN，严禁复用用户 Cookie）
+
+  parameters:
+    PageParam:
+      name: page
+      in: query
+      required: false
+      schema:
+        type: integer
+        minimum: 1
+        default: 1
+      description: 页码（<=0 时服务端归一化为 1）
+    SizeParam:
+      name: size
+      in: query
+      required: false
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 100
+        default: 20
+      description: 每页条数（默认 20，最大 100）
+    IdPathParam:
+      name: id
+      in: path
+      required: true
+      schema:
+        type: string
+        pattern: '^[0-9]+$'
+      description: 十进制整数主键字符串
+
   schemas:
+    Role:
+      type: string
+      enum: [STUDENT, TEACHER, ADMIN]
+    AccountStatus:
+      type: string
+      enum: [ACTIVE, DISABLED]
+    ProblemVisibility:
+      type: string
+      enum: [PUBLIC, PRIVATE]
+    ProblemStatus:
+      type: string
+      enum: [ACTIVE, ARCHIVED]
+    VersionStatus:
+      type: string
+      enum: [DRAFT, VALIDATING, READY]
+    Difficulty:
+      type: string
+      enum: [EASY, MEDIUM, HARD]
+    CheckerType:
+      type: string
+      enum: [EXACT, TOKENS]
+    Language:
+      type: string
+      enum: [CPP17, C11, PY3, JAVA17]
+    ContextType:
+      type: string
+      enum: [PRACTICE, EXAM, VALIDATION]
+    Verdict:
+      type: string
+      enum: [AC, WA, CE, TLE, MLE, RE, OLE, SYSTEM_ERROR]
+    SubmissionStatus:
+      type: string
+      enum: [QUEUED, RUNNING, RETRY_WAIT, FINISHED, FAILED]
+    JudgePhase:
+      type: string
+      enum: [PREPARING, COMPILING, RUNNING, REPORTING]
+    AttemptStatus:
+      type: string
+      enum: [CREATED, LEASED, SUCCEEDED, INFRA_FAILED, EXPIRED]
+    PaperStatus:
+      type: string
+      enum: [DRAFT, SEALED]
+    ExamState:
+      type: string
+      enum: [DRAFT, SCHEDULED, RUNNING, GRADING, CLOSED, CANCELED]
+    FeedbackPolicy:
+      type: string
+      enum: [VERDICT_ONLY]
+    ArtifactKind:
+      type: string
+      enum: [input, expected]
+
     ErrorResponse:
       type: object
       required: [code, message, requestId]
@@ -32,6 +134,20 @@ components:
         code: { type: string }
         message: { type: string }
         requestId: { type: string }
+
+    HealthResponse:
+      type: object
+      required: [status]
+      properties:
+        status: { type: string, example: ok }
+
+    LoginRequest:
+      type: object
+      required: [username, password]
+      properties:
+        username: { type: string, minLength: 1 }
+        password: { type: string, minLength: 1 }
+
     UserSummary:
       type: object
       required: [id, username, displayName, role, status]
@@ -39,8 +155,9 @@ components:
         id: { type: string }
         username: { type: string }
         displayName: { type: string }
-        role: { type: string, enum: [STUDENT, TEACHER, ADMIN] }
-        status: { type: string, enum: [ACTIVE, DISABLED] }
+        role: { $ref: '#/components/schemas/Role' }
+        status: { $ref: '#/components/schemas/AccountStatus' }
+
     MeResponse:
       type: object
       required: [user, serverTime]
@@ -48,56 +165,924 @@ components:
         user: { $ref: '#/components/schemas/UserSummary' }
         serverTime: { type: string, format: date-time }
         csrfToken: { type: string }
+
+    CreateUserRequest:
+      type: object
+      required: [username, displayName, initialPassword, role]
+      properties:
+        username: { type: string, minLength: 3, maxLength: 64 }
+        displayName: { type: string, minLength: 1, maxLength: 64 }
+        initialPassword: { type: string, minLength: 8 }
+        role: { $ref: '#/components/schemas/Role' }
+
+    UpdateUserStatusRequest:
+      type: object
+      required: [status]
+      properties:
+        status: { $ref: '#/components/schemas/AccountStatus' }
+
     RunLimits:
       type: object
       required: [timeLimitMs, wallLimitMs, memoryLimitKb, outputLimitBytes]
       properties:
+        timeLimitMs: { type: integer, minimum: 100, maximum: 3000 }
+        wallLimitMs: { type: integer, minimum: 100, maximum: 5000 }
+        memoryLimitKb: { type: integer, minimum: 65536, maximum: 262144 }
+        outputLimitBytes: { type: integer, minimum: 1024, maximum: 1048576 }
+
+    ProblemSummary:
+      type: object
+      required: [id, title, visibility, status, difficulty, currentVersionNo, ownerName, updatedAt]
+      properties:
+        id: { type: string }
+        title: { type: string }
+        visibility: { $ref: '#/components/schemas/ProblemVisibility' }
+        status: { $ref: '#/components/schemas/ProblemStatus' }
+        difficulty: { $ref: '#/components/schemas/Difficulty' }
+        currentVersionNo: { type: integer, nullable: true }
+        ownerName: { type: string }
+        updatedAt: { type: string, format: date-time }
+        latestVersionId: { type: string, nullable: true }
+
+    ReadyVersionOption:
+      type: object
+      required: [versionId, problemId, title, versionNo, difficulty]
+      properties:
+        versionId: { type: string }
+        problemId: { type: string }
+        title: { type: string }
+        versionNo: { type: integer }
+        difficulty: { $ref: '#/components/schemas/Difficulty' }
+
+    SampleCase:
+      type: object
+      required: [ordinal, input, expectedOutput]
+      properties:
+        ordinal: { type: integer }
+        input: { type: string }
+        expectedOutput: { type: string }
+
+    ProblemDetail:
+      type: object
+      required:
+        - id
+        - title
+        - versionId
+        - versionNo
+        - statementMarkdown
+        - difficulty
+        - checkerType
+        - limits
+        - samples
+        - language
+        - languages
+        - feedbackPolicy
+        - hasVisibleCases
+        - ownerName
+        - organization
+        - fullScore
+      properties:
+        id: { type: string }
+        title: { type: string }
+        versionId: { type: string }
+        versionNo: { type: integer }
+        statementMarkdown: { type: string }
+        difficulty: { $ref: '#/components/schemas/Difficulty' }
+        checkerType: { $ref: '#/components/schemas/CheckerType' }
+        limits: { $ref: '#/components/schemas/RunLimits' }
+        samples:
+          type: array
+          items: { $ref: '#/components/schemas/SampleCase' }
+        language: { $ref: '#/components/schemas/Language' }
+        languages:
+          type: array
+          items: { $ref: '#/components/schemas/Language' }
+        feedbackPolicy:
+          type: string
+          enum: [FULL, VERDICT_ONLY]
+        hasVisibleCases: { type: boolean }
+        ownerName: { type: string }
+        organization: { type: string }
+        fullScore: { type: number, nullable: true }
+
+    CaseMeta:
+      type: object
+      required: [id, ordinal, isSample, inputBytes, expectedBytes, inputHash, expectedHash]
+      properties:
+        id: { type: string }
+        ordinal: { type: integer }
+        isSample: { type: boolean }
+        inputBytes: { type: integer }
+        expectedBytes: { type: integer }
+        inputHash: { type: string }
+        expectedHash: { type: string }
+
+    ProblemVersionDraft:
+      type: object
+      required:
+        - id
+        - problemId
+        - problemTitle
+        - versionNo
+        - status
+        - revision
+        - statementMarkdown
+        - difficulty
+        - checkerType
+        - limits
+        - cases
+        - contentHash
+        - validationSubmissionId
+        - validationNote
+        - readyAt
+      properties:
+        id: { type: string }
+        problemId: { type: string }
+        problemTitle: { type: string }
+        versionNo: { type: integer }
+        status: { $ref: '#/components/schemas/VersionStatus' }
+        revision: { type: integer }
+        statementMarkdown: { type: string }
+        difficulty: { $ref: '#/components/schemas/Difficulty' }
+        checkerType: { $ref: '#/components/schemas/CheckerType' }
+        limits: { $ref: '#/components/schemas/RunLimits' }
+        cases:
+          type: array
+          items: { $ref: '#/components/schemas/CaseMeta' }
+        contentHash: { type: string, nullable: true }
+        validationSubmissionId: { type: string, nullable: true }
+        validationNote: { type: string, nullable: true }
+        readyAt: { type: string, format: date-time, nullable: true }
+
+    CreateProblemRequest:
+      type: object
+      required: [title, difficulty]
+      properties:
+        title: { type: string, maxLength: 200 }
+        visibility: { $ref: '#/components/schemas/ProblemVisibility' }
+        statementMarkdown: { type: string }
+        statementMd: { type: string }
+        difficulty: { $ref: '#/components/schemas/Difficulty' }
+
+    ForkVersionRequest:
+      type: object
+      properties:
+        sourceVersionId: { type: string }
+
+    UpdateProblemVersionRequest:
+      type: object
+      required: [difficulty, checkerType]
+      properties:
+        revision: { type: integer }
+        statementMarkdown: { type: string }
+        statementMd: { type: string }
+        difficulty: { $ref: '#/components/schemas/Difficulty' }
+        checkerType: { $ref: '#/components/schemas/CheckerType' }
+        limits: { $ref: '#/components/schemas/RunLimits' }
         timeLimitMs: { type: integer }
         wallLimitMs: { type: integer }
         memoryLimitKb: { type: integer }
         outputLimitBytes: { type: integer }
+
+    UploadCaseJSONRequest:
+      type: object
+      required: [ordinal, kind]
+      properties:
+        ordinal: { type: integer, minimum: 1, maximum: 10 }
+        isSample: { type: boolean }
+        kind: { $ref: '#/components/schemas/ArtifactKind' }
+        content: { type: string }
+
+    ValidateVersionRequest:
+      type: object
+      properties:
+        language: { $ref: '#/components/schemas/Language' }
+        referenceSource: { type: string }
+        sourceCode: { type: string }
+
+    ValidateVersionResponse:
+      type: object
+      required: [submissionId, validationSubmissionId, status]
+      properties:
+        submissionId: { type: string }
+        validationSubmissionId: { type: string }
+        status: { $ref: '#/components/schemas/VersionStatus' }
+
+    PublishProblemRequest:
+      type: object
+      required: [versionId, visibility]
+      properties:
+        versionId: { type: string }
+        visibility: { $ref: '#/components/schemas/ProblemVisibility' }
+
+    PublishProblemResponse:
+      type: object
+      required: [problemId, currentVersionId]
+      properties:
+        problemId: { type: string }
+        currentVersionId: { type: string }
+
     SubmitRequest:
       type: object
       required: [problemId, language, sourceCode]
       properties:
         problemId: { type: string }
         examId: { type: string, nullable: true }
-        language: { type: string, enum: [CPP17, C11, PY3, JAVA17] }
+        language: { $ref: '#/components/schemas/Language' }
         sourceCode: { type: string, minLength: 1, maxLength: 65536 }
+
     SubmitResponse:
       type: object
       required: [submissionId, status, acceptedAt, pollAfterMs, requestId]
       properties:
         submissionId: { type: string }
-        status: { type: string, enum: [QUEUED, RUNNING, RETRY_WAIT, FINISHED, FAILED] }
+        status: { $ref: '#/components/schemas/SubmissionStatus' }
         acceptedAt: { type: string, format: date-time }
         pollAfterMs: { type: integer }
         requestId: { type: string }
 
+    CaseResultView:
+      type: object
+      required: [ordinal, verdict, cpuMs, memoryKb, isSample, expectedOutput, actualOutput, truncated]
+      properties:
+        ordinal: { type: integer }
+        verdict: { $ref: '#/components/schemas/Verdict' }
+        cpuMs: { type: integer }
+        wallMs: { type: integer }
+        memoryKb: { type: integer }
+        isSample: { type: boolean }
+        expectedOutput: { type: string, nullable: true }
+        actualOutput: { type: string, nullable: true }
+        truncated: { type: boolean }
+
+    AttemptView:
+      type: object
+      required: [attemptNo, status, phase, workerId, leaseUntil, verdict, infraErrorCode, startedAt, finishedAt]
+      properties:
+        attemptNo: { type: integer }
+        status: { $ref: '#/components/schemas/AttemptStatus' }
+        phase: { $ref: '#/components/schemas/JudgePhase', nullable: true }
+        workerId: { type: string, nullable: true }
+        leaseUntil: { type: string, format: date-time, nullable: true }
+        verdict: { $ref: '#/components/schemas/Verdict', nullable: true }
+        infraErrorCode: { type: string, nullable: true }
+        startedAt: { type: string, format: date-time, nullable: true }
+        finishedAt: { type: string, format: date-time, nullable: true }
+
+    SubmissionDetail:
+      type: object
+      required:
+        - id
+        - problemId
+        - problemTitle
+        - examId
+        - examTitle
+        - contextType
+        - language
+        - sourceCode
+        - status
+        - phase
+        - verdict
+        - acceptedAt
+        - updatedAt
+        - finishedAt
+        - retryAt
+        - retryCount
+        - versionNo
+        - versionContentHash
+        - environmentDigest
+        - limits
+        - totalCaseCount
+        - cases
+        - attempts
+        - compileLog
+        - verdictReason
+        - pollAfterMs
+        - policyNote
+      properties:
+        id: { type: string }
+        problemId: { type: string }
+        problemTitle: { type: string }
+        examId: { type: string, nullable: true }
+        examTitle: { type: string, nullable: true }
+        contextType: { $ref: '#/components/schemas/ContextType' }
+        language: { $ref: '#/components/schemas/Language' }
+        sourceCode: { type: string }
+        status: { $ref: '#/components/schemas/SubmissionStatus' }
+        phase: { $ref: '#/components/schemas/JudgePhase', nullable: true }
+        verdict: { $ref: '#/components/schemas/Verdict', nullable: true }
+        acceptedAt: { type: string, format: date-time }
+        updatedAt: { type: string, format: date-time }
+        finishedAt: { type: string, format: date-time, nullable: true }
+        retryAt: { type: string, format: date-time, nullable: true }
+        retryCount: { type: integer }
+        versionNo: { type: integer }
+        versionContentHash: { type: string }
+        environmentDigest: { type: string }
+        limits: { $ref: '#/components/schemas/RunLimits' }
+        totalCaseCount: { type: integer }
+        cases:
+          type: array
+          items: { $ref: '#/components/schemas/CaseResultView' }
+        attempts:
+          type: array
+          items: { $ref: '#/components/schemas/AttemptView' }
+        compileLog: { type: string, nullable: true }
+        verdictReason: { type: string, nullable: true }
+        pollAfterMs: { type: integer }
+        policyNote: { type: string, nullable: true }
+
+    SubmissionListItem:
+      type: object
+      required: [id, problemId, problemTitle, examTitle, contextType, status, verdict, acceptedAt, language]
+      properties:
+        id: { type: string }
+        problemId: { type: string }
+        problemTitle: { type: string }
+        examTitle: { type: string, nullable: true }
+        contextType: { $ref: '#/components/schemas/ContextType' }
+        status: { $ref: '#/components/schemas/SubmissionStatus' }
+        verdict: { $ref: '#/components/schemas/Verdict', nullable: true }
+        acceptedAt: { type: string, format: date-time }
+        language: { $ref: '#/components/schemas/Language' }
+
+    PaperItemDetail:
+      type: object
+      required: [problemVersionId, problemId, title, ordinal, fullScore, versionNo, ready]
+      properties:
+        problemVersionId: { type: string }
+        problemId: { type: string }
+        title: { type: string }
+        ordinal: { type: integer }
+        fullScore: { type: number }
+        versionNo: { type: integer }
+        ready: { type: boolean }
+
+    PaperSummary:
+      type: object
+      required: [id, title, status, revision, itemCount, updatedAt]
+      properties:
+        id: { type: string }
+        title: { type: string }
+        status: { $ref: '#/components/schemas/PaperStatus' }
+        revision: { type: integer }
+        itemCount: { type: integer }
+        updatedAt: { type: string, format: date-time }
+
+    PaperDetail:
+      allOf:
+        - $ref: '#/components/schemas/PaperSummary'
+        - type: object
+          required: [items]
+          properties:
+            items:
+              type: array
+              items: { $ref: '#/components/schemas/PaperItemDetail' }
+
+    CreatePaperRequest:
+      type: object
+      required: [title]
+      properties:
+        title: { type: string, maxLength: 200 }
+
+    PaperItemInput:
+      type: object
+      required: [problemVersionId, ordinal, fullScore]
+      properties:
+        problemVersionId: { type: string }
+        ordinal: { type: integer, minimum: 1 }
+        fullScore:
+          oneOf:
+            - type: number
+            - type: string
+          description: 分值，兼容 JSON 数字与 DECIMAL(8,2) 字符串
+
+    UpdatePaperItemsRequest:
+      type: object
+      required: [items]
+      properties:
+        revision: { type: integer }
+        items:
+          type: array
+          minItems: 1
+          maxItems: 20
+          items: { $ref: '#/components/schemas/PaperItemInput' }
+
+    ExamSummary:
+      type: object
+      required: [id, title, state, startAt, endAt, paperTitle, ownerName, memberCount, isMember]
+      properties:
+        id: { type: string }
+        title: { type: string }
+        state: { $ref: '#/components/schemas/ExamState' }
+        startAt: { type: string, format: date-time }
+        endAt: { type: string, format: date-time }
+        paperTitle: { type: string }
+        ownerName: { type: string }
+        memberCount: { type: integer, nullable: true }
+        isMember: { type: boolean }
+
+    ExamProblemSummary:
+      type: object
+      required: [problemId, ordinal, fullScore, title, versionNo, difficulty, submissionCount]
+      properties:
+        problemId: { type: string }
+        ordinal: { type: integer }
+        fullScore: { type: number }
+        title: { type: string }
+        versionNo: { type: integer }
+        difficulty: { $ref: '#/components/schemas/Difficulty' }
+        submissionCount: { type: integer }
+
+    ExamDetail:
+      allOf:
+        - $ref: '#/components/schemas/ExamSummary'
+        - type: object
+          required:
+            - serverTime
+            - feedbackPolicy
+            - allowedLanguages
+            - environmentDigest
+            - maxScore
+            - problems
+            - myScore
+            - gradesPublishedAt
+            - entered
+          properties:
+            serverTime: { type: string, format: date-time }
+            feedbackPolicy: { $ref: '#/components/schemas/FeedbackPolicy' }
+            allowedLanguages:
+              type: array
+              items: { $ref: '#/components/schemas/Language' }
+            environmentDigest: { type: string }
+            maxScore: { type: number }
+            problems:
+              type: array
+              items: { $ref: '#/components/schemas/ExamProblemSummary' }
+            myScore: { type: number, nullable: true }
+            gradesPublishedAt: { type: string, format: date-time, nullable: true }
+            entered: { type: boolean }
+
+    EnterExamResponse:
+      type: object
+      required: [examRecordId, serverTime, state]
+      properties:
+        examRecordId: { type: string }
+        serverTime: { type: string, format: date-time }
+        state: { $ref: '#/components/schemas/ExamState' }
+
+    ExamMember:
+      type: object
+      required: [userId, displayName, username, joinedAt]
+      properties:
+        userId: { type: string }
+        displayName: { type: string }
+        username: { type: string }
+        joinedAt: { type: string, format: date-time, nullable: true }
+
+    ExamDraft:
+      type: object
+      required:
+        - id
+        - title
+        - paperId
+        - paperTitle
+        - state
+        - startAt
+        - endAt
+        - allowedLanguages
+        - environmentDigest
+        - feedbackPolicy
+        - members
+      properties:
+        id: { type: string }
+        title: { type: string }
+        paperId: { type: string }
+        paperTitle: { type: string }
+        state: { $ref: '#/components/schemas/ExamState' }
+        startAt: { type: string, format: date-time }
+        endAt: { type: string, format: date-time }
+        allowedLanguages:
+          type: array
+          items: { $ref: '#/components/schemas/Language' }
+        environmentDigest: { type: string }
+        feedbackPolicy: { $ref: '#/components/schemas/FeedbackPolicy' }
+        members:
+          type: array
+          items: { $ref: '#/components/schemas/ExamMember' }
+
+    CreateExamRequest:
+      type: object
+      required: [paperId, title, startAt, endAt]
+      properties:
+        paperId: { type: string }
+        title: { type: string, maxLength: 200 }
+        startAt: { type: string, format: date-time }
+        endAt: { type: string, format: date-time }
+
+    SetExamMembersRequest:
+      type: object
+      required: [userIds]
+      properties:
+        userIds:
+          type: array
+          items: { type: string }
+
+    CancelExamRequest:
+      type: object
+      required: [reason]
+      properties:
+        reason: { type: string, minLength: 1 }
+
+    ExamPublishCheckIssue:
+      type: object
+      required: [level, code, message]
+      properties:
+        level: { type: string, enum: [error, warn] }
+        code: { type: string }
+        message: { type: string }
+
+    ExamPublishCheck:
+      type: object
+      required: [ok, problems]
+      properties:
+        ok: { type: boolean }
+        problems:
+          type: array
+          items: { $ref: '#/components/schemas/ExamPublishCheckIssue' }
+
+    GradeBlocker:
+      type: object
+      required: [submissionId, reason]
+      properties:
+        submissionId: { type: string }
+        reason: { type: string }
+
+    StudentGradeRow:
+      type: object
+      required:
+        - userId
+        - displayName
+        - username
+        - totalScore
+        - submittedCount
+        - pendingCount
+        - systemErrorCount
+        - joinedAt
+      properties:
+        userId: { type: string }
+        displayName: { type: string }
+        username: { type: string }
+        totalScore: { type: number, nullable: true }
+        submittedCount: { type: integer }
+        pendingCount: { type: integer }
+        systemErrorCount: { type: integer }
+        joinedAt: { type: string, format: date-time, nullable: true }
+
+    ExamGradeSummary:
+      type: object
+      required: [examId, state, published, publishedAt, maxScore, blockers, pendingTasks, systemErrors, rows]
+      properties:
+        examId: { type: string }
+        state: { $ref: '#/components/schemas/ExamState' }
+        published: { type: boolean }
+        publishedAt: { type: string, format: date-time, nullable: true }
+        maxScore: { type: number }
+        blockers:
+          type: array
+          items: { $ref: '#/components/schemas/GradeBlocker' }
+        pendingTasks: { type: integer }
+        systemErrors: { type: integer }
+        rows:
+          type: array
+          items: { $ref: '#/components/schemas/StudentGradeRow' }
+
+    GradeItem:
+      type: object
+      required: [problemId, title, ordinal, fullScore, score, verdict, submissionId]
+      properties:
+        problemId: { type: string }
+        title: { type: string }
+        ordinal: { type: integer }
+        fullScore: { type: number }
+        score: { type: number }
+        verdict: { $ref: '#/components/schemas/Verdict', nullable: true }
+        submissionId: { type: string, nullable: true }
+
+    MyGrade:
+      type: object
+      required: [examId, examTitle, totalScore, maxScore, publishedAt, published, items]
+      properties:
+        examId: { type: string }
+        examTitle: { type: string }
+        totalScore: { type: number, nullable: true }
+        maxScore: { type: number }
+        publishedAt: { type: string, format: date-time, nullable: true }
+        published: { type: boolean }
+        items:
+          type: array
+          items: { $ref: '#/components/schemas/GradeItem' }
+
+    JudgeTaskRow:
+      type: object
+      required:
+        - submissionId
+        - problemTitle
+        - userId
+        - contextType
+        - status
+        - phase
+        - attemptNo
+        - workerId
+        - leaseUntil
+        - verdict
+        - retryCount
+        - infraErrorCode
+        - acceptedAt
+        - updatedAt
+      properties:
+        submissionId: { type: string }
+        problemTitle: { type: string }
+        userId: { type: string }
+        contextType: { $ref: '#/components/schemas/ContextType' }
+        status: { $ref: '#/components/schemas/SubmissionStatus' }
+        phase: { $ref: '#/components/schemas/JudgePhase', nullable: true }
+        attemptNo: { type: integer }
+        workerId: { type: string, nullable: true }
+        leaseUntil: { type: string, format: date-time, nullable: true }
+        verdict: { $ref: '#/components/schemas/Verdict', nullable: true }
+        finalVerdict: { $ref: '#/components/schemas/Verdict', nullable: true }
+        retryCount: { type: integer }
+        activeAttemptId: { type: string, nullable: true }
+        attemptStatus: { $ref: '#/components/schemas/AttemptStatus', nullable: true }
+        infraErrorCode: { type: string, nullable: true }
+        acceptedAt: { type: string, format: date-time }
+        updatedAt: { type: string, format: date-time }
+
+    RecoverSubmissionRequest:
+      type: object
+      required: [reason]
+      properties:
+        reason: { type: string, minLength: 1 }
+
+    RecoverSubmissionResponse:
+      type: object
+      required: [submissionId, newAttemptId, attemptNo, status, alreadyRecovered]
+      properties:
+        submissionId: { type: string }
+        newAttemptId: { type: string }
+        attemptNo: { type: integer }
+        status: { $ref: '#/components/schemas/SubmissionStatus' }
+        alreadyRecovered: { type: boolean }
+
+    AuditEntry:
+      type: object
+      required: [id, actorName, action, targetType, targetId, detail, createdAt]
+      properties:
+        id: { type: string }
+        actorName: { type: string }
+        action: { type: string }
+        targetType: { type: string }
+        targetId: { type: string }
+        detail: { type: string }
+        createdAt: { type: string, format: date-time }
+
+    PageResultProblemSummary:
+      type: object
+      required: [items, page, size, total]
+      properties:
+        items:
+          type: array
+          items: { $ref: '#/components/schemas/ProblemSummary' }
+        page: { type: integer }
+        size: { type: integer }
+        total: { type: integer }
+
+    PageResultSubmissionListItem:
+      type: object
+      required: [items, page, size, total]
+      properties:
+        items:
+          type: array
+          items: { $ref: '#/components/schemas/SubmissionListItem' }
+        page: { type: integer }
+        size: { type: integer }
+        total: { type: integer }
+
+    PageResultExamSummary:
+      type: object
+      required: [items, page, size, total]
+      properties:
+        items:
+          type: array
+          items: { $ref: '#/components/schemas/ExamSummary' }
+        page: { type: integer }
+        size: { type: integer }
+        total: { type: integer }
+
+    PageResultPaperSummary:
+      type: object
+      required: [items, page, size, total]
+      properties:
+        items:
+          type: array
+          items: { $ref: '#/components/schemas/PaperSummary' }
+        page: { type: integer }
+        size: { type: integer }
+        total: { type: integer }
+
+    PageResultUserSummary:
+      type: object
+      required: [items, page, size, total]
+      properties:
+        items:
+          type: array
+          items: { $ref: '#/components/schemas/UserSummary' }
+        page: { type: integer }
+        size: { type: integer }
+        total: { type: integer }
+
+    PageResultJudgeTaskRow:
+      type: object
+      required: [items, page, size, total]
+      properties:
+        items:
+          type: array
+          items: { $ref: '#/components/schemas/JudgeTaskRow' }
+        page: { type: integer }
+        size: { type: integer }
+        total: { type: integer }
+
+    PageResultAuditEntry:
+      type: object
+      required: [items, page, size, total]
+      properties:
+        items:
+          type: array
+          items: { $ref: '#/components/schemas/AuditEntry' }
+        page: { type: integer }
+        size: { type: integer }
+        total: { type: integer }
+
+    # 内部评测协议 DTO（§6.2）
+    TestCaseMeta:
+      type: object
+      required: [testCaseId, ordinal, isSample, inputHash, expectedHash, inputBytes, expectedBytes]
+      properties:
+        testCaseId: { type: string }
+        ordinal: { type: integer }
+        isSample: { type: boolean }
+        inputHash: { type: string }
+        expectedHash: { type: string }
+        inputBytes: { type: integer }
+        expectedBytes: { type: integer }
+
+    ClaimRequest:
+      type: object
+      required: [workerId]
+      properties:
+        workerId: { type: string, maxLength: 64 }
+
+    ClaimResponse:
+      type: object
+      required:
+        - attemptId
+        - submissionId
+        - leaseToken
+        - leaseUntil
+        - language
+        - sourceCode
+        - versionContentHash
+        - environmentDigest
+        - checkerType
+        - limits
+        - testCases
+      properties:
+        attemptId: { type: string }
+        submissionId: { type: string }
+        leaseToken: { type: string }
+        leaseUntil: { type: string, format: date-time }
+        language: { $ref: '#/components/schemas/Language' }
+        sourceCode: { type: string }
+        versionContentHash: { type: string }
+        environmentDigest: { type: string }
+        checkerType: { $ref: '#/components/schemas/CheckerType' }
+        limits: { $ref: '#/components/schemas/RunLimits' }
+        testCases:
+          type: array
+          items: { $ref: '#/components/schemas/TestCaseMeta' }
+
+    HeartbeatRequest:
+      type: object
+      required: [leaseToken]
+      properties:
+        leaseToken: { type: string }
+
+    HeartbeatResponse:
+      type: object
+      required: [leaseUntil]
+      properties:
+        leaseUntil: { type: string, format: date-time }
+
+    PhaseUpdateRequest:
+      type: object
+      required: [leaseToken, phase]
+      properties:
+        leaseToken: { type: string }
+        phase: { $ref: '#/components/schemas/JudgePhase' }
+
+    CaseResultReport:
+      type: object
+      required: [testCaseId, verdict, cpuMs, wallMs, memoryKb]
+      properties:
+        testCaseId: { type: string }
+        verdict: { $ref: '#/components/schemas/Verdict' }
+        cpuMs: { type: integer }
+        wallMs: { type: integer }
+        memoryKb: { type: integer }
+        exitCode: { type: integer, nullable: true }
+        termSignal: { type: integer, nullable: true }
+        outputHash: { type: string, nullable: true }
+        sampleOutputPreview: { type: string, nullable: true, maxLength: 4096 }
+
+    ResultReportRequest:
+      type: object
+      required: [leaseToken, verdict, reportHash, caseResults]
+      properties:
+        leaseToken: { type: string }
+        verdict: { $ref: '#/components/schemas/Verdict' }
+        compileLog: { type: string, nullable: true }
+        reportHash: { type: string, minLength: 64, maxLength: 64 }
+        caseResults:
+          type: array
+          items: { $ref: '#/components/schemas/CaseResultReport' }
+
+    ResultReportResponse:
+      type: object
+      required: [status]
+      properties:
+        status:
+          type: string
+          enum: [accepted, duplicate, stale]
+
+    InfraFailureRequest:
+      type: object
+      required: [leaseToken, infraErrorCode, phase]
+      properties:
+        leaseToken: { type: string }
+        infraErrorCode: { type: string, maxLength: 64 }
+        phase: { $ref: '#/components/schemas/JudgePhase' }
+        message: { type: string, maxLength: 512 }
+
 paths:
   /health:
     get:
+      tags: [system]
       summary: 健康检查
       responses:
-        '200': { description: OK }
+        '200':
+          description: 服务健康
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/HealthResponse' }
+
   /auth/login:
     post:
+      tags: [auth]
       summary: 登录建立服务端 Cookie 会话并签发 CSRF 令牌
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/LoginRequest' }
       responses:
         '200':
           description: 登录成功
           content:
             application/json:
               schema: { $ref: '#/components/schemas/MeResponse' }
-        '401': { description: 认证失败 }
+        '401':
+          description: 认证失败
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '422':
+          description: 请求参数非法
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+
   /auth/logout:
     post:
+      tags: [auth]
       summary: 撤销当前服务端会话
       security: [{ sessionCookie: [], csrfHeader: [] }]
       responses:
         '204': { description: 已注销 }
+
   /me:
     get:
+      tags: [auth]
       summary: 获取当前登录用户概要与服务端 UTC 时间
       security: [{ sessionCookie: [] }]
       responses:
@@ -106,21 +1091,55 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/MeResponse' }
+        '401':
+          description: 未认证
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+
   /problems:
     get:
+      tags: [problems]
       summary: 分页查询公开练习题（支持 keyword、difficulty、page、size）
       security: [{ sessionCookie: [] }]
+      parameters:
+        - name: keyword
+          in: query
+          schema: { type: string }
+        - name: difficulty
+          in: query
+          schema: { $ref: '#/components/schemas/Difficulty' }
+        - $ref: '#/components/parameters/PageParam'
+        - $ref: '#/components/parameters/SizeParam'
       responses:
-        '200': { description: PageResult<ProblemSummary> }
+        '200':
+          description: 公开题库分页列表
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PageResultProblemSummary' }
+
   /problems/{id}:
     get:
+      tags: [problems]
       summary: 查询公开题目当前 READY 版本详情与公开样例（严格屏蔽隐藏测试点）
       security: [{ sessionCookie: [] }]
+      parameters:
+        - $ref: '#/components/parameters/IdPathParam'
       responses:
-        '200': { description: ProblemDetail }
-        '404': { description: 不存在或无权访问 }
+        '200':
+          description: 题目详情
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ProblemDetail' }
+        '404':
+          description: 不存在或无权访问
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+
   /submissions:
     post:
+      tags: [submissions]
       summary: 正式练习或考试代码提交（必须携带 UUID Idempotency-Key）
       security: [{ sessionCookie: [], csrfHeader: [] }]
       parameters:
@@ -139,218 +1158,896 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/SubmitResponse' }
-        '409': { description: 幂等冲突或考试未开放 }
-        '422': { description: 参数非法 }
-        '429': { description: 配额或全局队列上限触发 }
+        '403':
+          description: 非考试名单成员
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '404':
+          description: 题目或考试不可访问
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '409':
+          description: 幂等冲突或考试未开放
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '422':
+          description: 参数非法
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '429':
+          description: 配额或全局队列上限触发
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
     get:
+      tags: [submissions]
       summary: 查询本人提交历史或教师所属考试提交
       security: [{ sessionCookie: [] }]
+      parameters:
+        - name: examId
+          in: query
+          schema: { type: string }
+        - name: problemId
+          in: query
+          schema: { type: string }
+        - name: context
+          in: query
+          schema: { $ref: '#/components/schemas/ContextType' }
+        - name: status
+          in: query
+          schema: { $ref: '#/components/schemas/SubmissionStatus' }
+        - name: verdict
+          in: query
+          schema: { $ref: '#/components/schemas/Verdict' }
+        - $ref: '#/components/parameters/PageParam'
+        - $ref: '#/components/parameters/SizeParam'
       responses:
-        '200': { description: PageResult<SubmissionListItem> }
+        '200':
+          description: 提交分页列表
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PageResultSubmissionListItem' }
+
   /submissions/{id}:
     get:
+      tags: [submissions]
       summary: 对象级授权查询提交详情与脱敏反馈（遵循 BR-08 / BR-12）
       security: [{ sessionCookie: [] }]
+      parameters:
+        - $ref: '#/components/parameters/IdPathParam'
       responses:
-        '200': { description: SubmissionDetail }
-        '404': { description: 不存在或无权访问 }
+        '200':
+          description: 提交详情
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SubmissionDetail' }
+        '404':
+          description: 不存在或无权访问
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+
   /exams:
     get:
+      tags: [exams]
       summary: 查询本人参与或拥有的考试列表
       security: [{ sessionCookie: [] }]
+      parameters:
+        - $ref: '#/components/parameters/PageParam'
+        - $ref: '#/components/parameters/SizeParam'
       responses:
-        '200': { description: PageResult<ExamSummary> }
+        '200':
+          description: 考试分页列表
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PageResultExamSummary' }
+
   /exams/{id}:
     get:
+      tags: [exams]
       summary: 查询考试概要与服务端时间（未开考不返回题面）
       security: [{ sessionCookie: [] }]
+      parameters:
+        - $ref: '#/components/parameters/IdPathParam'
       responses:
-        '200': { description: ExamDetail }
+        '200':
+          description: 考试详情
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ExamDetail' }
+        '404':
+          description: 不存在或无权访问
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+
   /exams/{id}/enter:
     post:
+      tags: [exams]
       summary: 名单考生幂等进入考试并创建 exam_record
       security: [{ sessionCookie: [], csrfHeader: [] }]
+      parameters:
+        - $ref: '#/components/parameters/IdPathParam'
       responses:
-        '200': { description: EnterExamResponse }
+        '200':
+          description: 进入成功
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/EnterExamResponse' }
+        '403':
+          description: 非名单考生
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '409':
+          description: 考试尚未开始或已取消
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+
   /exams/{id}/problems/{problemId}:
     get:
+      tags: [exams]
       summary: 获取试卷中固定版本的题目详情（开考前考生不可读）
       security: [{ sessionCookie: [] }]
+      parameters:
+        - $ref: '#/components/parameters/IdPathParam'
+        - name: problemId
+          in: path
+          required: true
+          schema: { type: string, pattern: '^[0-9]+$' }
       responses:
-        '200': { description: ProblemDetail }
+        '200':
+          description: 考试题目详情
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ProblemDetail' }
+        '404':
+          description: 不存在或无权访问
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '409':
+          description: 考试尚未开始
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+
   /exams/{id}/my-grade:
     get:
+      tags: [exams]
       summary: 查询本人考试成绩（仅 CLOSED 后返回分题明细）
       security: [{ sessionCookie: [] }]
+      parameters:
+        - $ref: '#/components/parameters/IdPathParam'
       responses:
-        '200': { description: MyGrade }
+        '200':
+          description: 本人考试成绩
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/MyGrade' }
+        '404':
+          description: 不存在或非名单成员
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+
   /teacher/problems:
     get:
+      tags: [teacher]
       summary: 教师本人题目列表（含 latestVersionId）
       security: [{ sessionCookie: [] }]
+      parameters:
+        - name: keyword
+          in: query
+          schema: { type: string }
+        - $ref: '#/components/parameters/PageParam'
+        - $ref: '#/components/parameters/SizeParam'
       responses:
-        '200': { description: PageResult<ProblemSummary> }
+        '200':
+          description: 教师题目分页列表
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PageResultProblemSummary' }
     post:
+      tags: [teacher]
       summary: 创建新题目与首个 DRAFT 版本
       security: [{ sessionCookie: [], csrfHeader: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreateProblemRequest' }
       responses:
-        '201': { description: ProblemVersionDraft }
+        '201':
+          description: 已创建草稿版本
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ProblemVersionDraft' }
+
   /teacher/problems/{id}/versions:
     post:
+      tags: [teacher]
       summary: 复制新草稿版本（不修改已有 READY 版本）
       security: [{ sessionCookie: [], csrfHeader: [] }]
+      parameters:
+        - $ref: '#/components/parameters/IdPathParam'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ForkVersionRequest' }
       responses:
-        '201': { description: ProblemVersionDraft }
+        '201':
+          description: 已复制新草稿版本
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ProblemVersionDraft' }
+
   /teacher/problems/{id}/publish:
     post:
+      tags: [teacher]
       summary: 指定 READY 版本为题目入口并设置可见性
       security: [{ sessionCookie: [], csrfHeader: [] }]
+      parameters:
+        - $ref: '#/components/parameters/IdPathParam'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/PublishProblemRequest' }
       responses:
-        '200': { description: 发布结果 }
+        '200':
+          description: 发布成功
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PublishProblemResponse' }
+        '409':
+          description: 非 READY 版本不可发布
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+
   /teacher/problem-versions/{id}:
     get:
+      tags: [teacher]
       summary: 读取题目版本草稿与测试点元数据
       security: [{ sessionCookie: [] }]
+      parameters:
+        - $ref: '#/components/parameters/IdPathParam'
       responses:
-        '200': { description: ProblemVersionDraft }
+        '200':
+          description: 版本草稿详情
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ProblemVersionDraft' }
     put:
+      tags: [teacher]
       summary: 使用 revision 乐观锁保存草稿版本
       security: [{ sessionCookie: [], csrfHeader: [] }]
+      parameters:
+        - $ref: '#/components/parameters/IdPathParam'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/UpdateProblemVersionRequest' }
       responses:
-        '200': { description: ProblemVersionDraft }
-        '409': { description: revision 过期或非 DRAFT 状态 }
+        '200':
+          description: 更新后的草稿详情
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ProblemVersionDraft' }
+        '409':
+          description: revision 过期或非 DRAFT 状态
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+
   /teacher/problem-versions/{id}/cases:
     post:
+      tags: [teacher]
       summary: 上传测试点（兼容 JSON 单侧增量与 multipart 双文件）
       security: [{ sessionCookie: [], csrfHeader: [] }]
+      parameters:
+        - $ref: '#/components/parameters/IdPathParam'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/UploadCaseJSONRequest' }
+          multipart/form-data:
+            schema:
+              type: object
+              required: [ordinal, input, expected]
+              properties:
+                ordinal: { type: integer, minimum: 1, maximum: 10 }
+                isSample: { type: boolean }
+                input: { type: string, format: binary }
+                expected: { type: string, format: binary }
       responses:
-        '201': { description: ProblemVersionDraft }
+        '201':
+          description: 上传后的版本草稿详情
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ProblemVersionDraft' }
+
   /teacher/problem-versions/{id}/validate:
     post:
+      tags: [teacher]
       summary: 用参考程序发起异步校验，版本进入 VALIDATING
       security: [{ sessionCookie: [], csrfHeader: [] }]
+      parameters:
+        - $ref: '#/components/parameters/IdPathParam'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ValidateVersionRequest' }
       responses:
-        '202': { description: 校验提交编号 }
+        '202':
+          description: 已受理参考程序校验
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ValidateVersionResponse' }
+
   /teacher/ready-versions:
     get:
+      tags: [teacher]
       summary: 组卷可选的 READY 题目版本列表
       security: [{ sessionCookie: [] }]
       responses:
-        '200': { description: ReadyVersionOption[] }
+        '200':
+          description: READY 版本列表
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/ReadyVersionOption' }
+
   /teacher/students:
     get:
+      tags: [teacher]
       summary: 导入名单可选的启用状态学生列表
       security: [{ sessionCookie: [] }]
       responses:
-        '200': { description: UserSummary[] }
+        '200':
+          description: 学生列表
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/UserSummary' }
+
   /teacher/papers:
     get:
+      tags: [teacher]
       summary: 教师试卷列表
       security: [{ sessionCookie: [] }]
+      parameters:
+        - $ref: '#/components/parameters/PageParam'
+        - $ref: '#/components/parameters/SizeParam'
       responses:
-        '200': { description: PageResult<PaperSummary> }
+        '200':
+          description: 试卷分页列表
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PageResultPaperSummary' }
     post:
+      tags: [teacher]
       summary: 创建草稿试卷
       security: [{ sessionCookie: [], csrfHeader: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreatePaperRequest' }
       responses:
-        '201': { description: PaperDetail }
+        '201':
+          description: 试卷详情
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PaperDetail' }
+
   /teacher/papers/{id}:
     get:
+      tags: [teacher]
       summary: 试卷详情与题项列表
       security: [{ sessionCookie: [] }]
+      parameters:
+        - $ref: '#/components/parameters/IdPathParam'
       responses:
-        '200': { description: PaperDetail }
+        '200':
+          description: 试卷详情
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PaperDetail' }
+
   /teacher/papers/{id}/items:
     put:
+      tags: [teacher]
       summary: 使用 revision 乐观锁整卷替换试卷题项
       security: [{ sessionCookie: [], csrfHeader: [] }]
+      parameters:
+        - $ref: '#/components/parameters/IdPathParam'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/UpdatePaperItemsRequest' }
       responses:
-        '200': { description: PaperDetail }
+        '200':
+          description: 更新后的试卷详情
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PaperDetail' }
+        '409':
+          description: 试卷已封存或 revision 冲突
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+
   /teacher/exams:
     get:
+      tags: [teacher]
       summary: 教师考试列表
       security: [{ sessionCookie: [] }]
+      parameters:
+        - $ref: '#/components/parameters/PageParam'
+        - $ref: '#/components/parameters/SizeParam'
       responses:
-        '200': { description: PageResult<ExamSummary> }
+        '200':
+          description: 考试分页列表
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PageResultExamSummary' }
     post:
+      tags: [teacher]
       summary: 创建考试草稿
       security: [{ sessionCookie: [], csrfHeader: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreateExamRequest' }
       responses:
-        '201': { description: ExamDraft }
+        '201':
+          description: 考试草稿详情
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ExamDraft' }
+
   /teacher/exams/{id}:
     get:
+      tags: [teacher]
       summary: 教师考试详情与名单
       security: [{ sessionCookie: [] }]
+      parameters:
+        - $ref: '#/components/parameters/IdPathParam'
       responses:
-        '200': { description: ExamDraft }
+        '200':
+          description: 考试草稿详情
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ExamDraft' }
+
   /teacher/exams/{id}/members:
     put:
+      tags: [teacher]
       summary: 替换草稿考试名单
       security: [{ sessionCookie: [], csrfHeader: [] }]
+      parameters:
+        - $ref: '#/components/parameters/IdPathParam'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/SetExamMembersRequest' }
       responses:
-        '200': { description: ExamDraft }
+        '200':
+          description: 更新后的考试详情与名单
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ExamDraft' }
+        '409':
+          description: 考试已发布，名单已冻结
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+
   /teacher/exams/{id}/publish-check:
     get:
+      tags: [teacher]
       summary: 考试发布前预检
       security: [{ sessionCookie: [] }]
+      parameters:
+        - $ref: '#/components/parameters/IdPathParam'
       responses:
-        '200': { description: ExamPublishCheck }
+        '200':
+          description: 预检结果
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ExamPublishCheck' }
+
   /teacher/exams/{id}/publish:
     post:
+      tags: [teacher]
       summary: 校验、封存试卷并发布考试
       security: [{ sessionCookie: [], csrfHeader: [] }]
+      parameters:
+        - $ref: '#/components/parameters/IdPathParam'
       responses:
-        '200': { description: ExamPublishCheck }
+        '200':
+          description: 发布成功
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ExamPublishCheck' }
+        '409':
+          description: 非草稿状态或开始时间已过
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '422':
+          description: 试卷为空、题目重复、未 READY 或名单为空
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+
   /teacher/exams/{id}/cancel:
     post:
+      tags: [teacher]
       summary: 开考前取消考试（原因必填）
       security: [{ sessionCookie: [], csrfHeader: [] }]
+      parameters:
+        - $ref: '#/components/parameters/IdPathParam'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CancelExamRequest' }
       responses:
-        '200': { description: ExamDraft }
+        '200':
+          description: 取消后的考试详情
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ExamDraft' }
+        '409':
+          description: 已开考或已结束，禁止取消
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+
   /teacher/exams/{id}/grades:
     get:
+      tags: [teacher]
       summary: 成绩汇总预览与阻塞项清单
       security: [{ sessionCookie: [] }]
+      parameters:
+        - $ref: '#/components/parameters/IdPathParam'
       responses:
-        '200': { description: ExamGradeSummary }
+        '200':
+          description: 成绩汇总
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ExamGradeSummary' }
+
   /teacher/exams/{id}/grades/publish:
     post:
-      summary: 冻结总分并发布成绩（有待评测或 SYSTEM_ERROR 时 409）
+      tags: [teacher]
+      summary: 冻结总分并发布成绩（有待评测或 SYSTEM_ERROR 时返回 409）
       security: [{ sessionCookie: [], csrfHeader: [] }]
+      parameters:
+        - $ref: '#/components/parameters/IdPathParam'
       responses:
-        '200': { description: ExamGradeSummary }
+        '200':
+          description: 发布后的成绩汇总
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ExamGradeSummary' }
+        '409':
+          description: 存在待评测任务、SYSTEM_ERROR 或考试未结束
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+
   /admin/users:
     get:
+      tags: [admin]
       summary: 管理员分页查询账户列表
       security: [{ sessionCookie: [] }]
+      parameters:
+        - $ref: '#/components/parameters/PageParam'
+        - $ref: '#/components/parameters/SizeParam'
       responses:
-        '200': { description: PageResult<UserSummary> }
+        '200':
+          description: 账户分页列表
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PageResultUserSummary' }
     post:
+      tags: [admin]
       summary: 管理员创建账户并写审计日志
       security: [{ sessionCookie: [], csrfHeader: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreateUserRequest' }
       responses:
-        '201': { description: UserSummary }
+        '201':
+          description: 已创建账户
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/UserSummary' }
+        '409':
+          description: 用户名已存在
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '422':
+          description: 参数非法
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+
   /admin/users/{id}/status:
     patch:
+      tags: [admin]
       summary: 停用/启用账户（停用立即撤销其全部有效会话并审计）
       security: [{ sessionCookie: [], csrfHeader: [] }]
+      parameters:
+        - $ref: '#/components/parameters/IdPathParam'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/UpdateUserStatusRequest' }
       responses:
-        '200': { description: UserSummary }
+        '200':
+          description: 更新后的账户概要
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/UserSummary' }
+        '204':
+          description: 状态已更新（无法回读用户概要时的兜底响应）
+
   /admin/judge/tasks:
     get:
+      tags: [admin]
       summary: 管理员分页查看评测任务队列视图
       security: [{ sessionCookie: [] }]
+      parameters:
+        - name: status
+          in: query
+          schema: { $ref: '#/components/schemas/SubmissionStatus' }
+        - $ref: '#/components/parameters/PageParam'
+        - $ref: '#/components/parameters/SizeParam'
       responses:
-        '200': { description: PageResult<JudgeTaskRow> }
+        '200':
+          description: 评测任务分页列表
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PageResultJudgeTaskRow' }
+
   /admin/submissions/{id}/recover:
     post:
+      tags: [admin]
       summary: 管理员人工恢复 FAILED 提交（已 CLOSED 考试拒绝）
       security: [{ sessionCookie: [], csrfHeader: [] }]
+      parameters:
+        - $ref: '#/components/parameters/IdPathParam'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/RecoverSubmissionRequest' }
       responses:
-        '200': { description: 恢复结果 }
+        '200':
+          description: 恢复结果
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RecoverSubmissionResponse' }
+        '409':
+          description: 非 FAILED 提交或所属考试已关闭
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+
   /admin/audit:
     get:
+      tags: [admin]
       summary: 管理员分页查看敏感操作审计日志
       security: [{ sessionCookie: [] }]
+      parameters:
+        - $ref: '#/components/parameters/PageParam'
+        - $ref: '#/components/parameters/SizeParam'
       responses:
-        '200': { description: PageResult<AuditEntry> }
+        '200':
+          description: 审计日志分页列表
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PageResultAuditEntry' }
+
+  # ------------------------------------------------------------------
+  # 内部评测协调接口（§6.2，仅监听内部端口 :8081，严禁外网暴露）
+  # ------------------------------------------------------------------
+  /internal/v1/attempts/{id}/claim:
+    servers:
+      - url: http://127.0.0.1:8081
+        description: 内部评测服务端口（Docker 内网为 http://api:8081）
+    post:
+      tags: [internal]
+      x-internal: true
+      summary: '[Internal] Worker 原子领取 CREATED 评测尝试并签发租约令牌'
+      security: [{ workerBearer: [] }]
+      parameters:
+        - $ref: '#/components/parameters/IdPathParam'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ClaimRequest' }
+      responses:
+        '200':
+          description: 领取成功并返回执行上下文
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ClaimResponse' }
+        '401':
+          description: 服务凭据无效
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '409':
+          description: 已被其他 Worker 领取或非活跃尝试
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+
+  /internal/v1/attempts/{id}/heartbeat:
+    servers:
+      - url: http://127.0.0.1:8081
+        description: 内部评测服务端口（Docker 内网为 http://api:8081）
+    post:
+      tags: [internal]
+      x-internal: true
+      summary: '[Internal] Worker 续期活跃评测租约（dbNow + 30s）'
+      security: [{ workerBearer: [] }]
+      parameters:
+        - $ref: '#/components/parameters/IdPathParam'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/HeartbeatRequest' }
+      responses:
+        '200':
+          description: 续约成功
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/HeartbeatResponse' }
+        '409':
+          description: 租约已失效或令牌不匹配（STALE_LEASE）
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+
+  /internal/v1/attempts/{id}/phase:
+    servers:
+      - url: http://127.0.0.1:8081
+        description: 内部评测服务端口（Docker 内网为 http://api:8081）
+    post:
+      tags: [internal]
+      x-internal: true
+      summary: '[Internal] Worker 上报当前执行阶段（PREPARING/COMPILING/RUNNING/REPORTING）'
+      security: [{ workerBearer: [] }]
+      parameters:
+        - $ref: '#/components/parameters/IdPathParam'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/PhaseUpdateRequest' }
+      responses:
+        '204': { description: 阶段已更新 }
+        '409':
+          description: 租约已失效（STALE_LEASE）
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+
+  /internal/v1/attempts/{id}/artifacts/{caseId}/{kind}:
+    servers:
+      - url: http://127.0.0.1:8081
+        description: 内部评测服务端口（Docker 内网为 http://api:8081）
+    get:
+      tags: [internal]
+      x-internal: true
+      summary: '[Internal] Worker 携带租约令牌流式下载测试点输入或期望输出制品'
+      security: [{ workerBearer: [] }]
+      parameters:
+        - $ref: '#/components/parameters/IdPathParam'
+        - name: caseId
+          in: path
+          required: true
+          schema: { type: string, pattern: '^[0-9]+$' }
+        - name: kind
+          in: path
+          required: true
+          schema: { $ref: '#/components/schemas/ArtifactKind' }
+        - name: X-Lease-Token
+          in: header
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: 测试点原始字节流
+          content:
+            application/octet-stream:
+              schema: { type: string, format: binary }
+        '401':
+          description: 缺少租约令牌或服务凭据无效
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '404':
+          description: 测试点不属于当前尝试或租约无效
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+
+  /internal/v1/attempts/{id}/result:
+    servers:
+      - url: http://127.0.0.1:8081
+        description: 内部评测服务端口（Docker 内网为 http://api:8081）
+    post:
+      tags: [internal]
+      x-internal: true
+      summary: '[Internal] Worker 回报结构化评测结果（请求体 <= 256 KiB，带 reportHash 幂等与 fencing）'
+      security: [{ workerBearer: [] }]
+      parameters:
+        - $ref: '#/components/parameters/IdPathParam'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ResultReportRequest' }
+      responses:
+        '200':
+          description: 回报处理状态（accepted / duplicate / stale）
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ResultReportResponse' }
+        '409':
+          description: 已终态尝试出现冲突的 reportHash
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+
+  /internal/v1/attempts/{id}/infra-failure:
+    servers:
+      - url: http://127.0.0.1:8081
+        description: 内部评测服务端口（Docker 内网为 http://api:8081）
+    post:
+      tags: [internal]
+      x-internal: true
+      summary: '[Internal] Worker 上报基础设施故障以触发退避重试或收敛为 SYSTEM_ERROR'
+      security: [{ workerBearer: [] }]
+      parameters:
+        - $ref: '#/components/parameters/IdPathParam'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/InfraFailureRequest' }
+      responses:
+        '204': { description: 故障已记录并调度重试 }
+        '409':
+          description: 租约已失效（STALE_LEASE）
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
