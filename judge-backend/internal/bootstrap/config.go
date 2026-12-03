@@ -3,8 +3,12 @@ package bootstrap
 import (
 	"os"
 	"strconv"
+	"strings"
 	"time"
 )
+
+// DefaultTrustedEnvDigest 与 deploy/.env.example 及 cmd/seed 保持一致的默认受信任评测环境摘要。
+const DefaultTrustedEnvDigest = "gcc-12.2-cpp17-c11-py3-java17"
 
 // APIConfig 定义主应用运行配置（通过环境变量/secret 注入，不提交仓库，对应 §9.1）。
 type APIConfig struct {
@@ -29,6 +33,7 @@ type WorkerConfig struct {
 	RabbitMQURL     string
 	RabbitMQQueue   string
 	SlotCount       int
+	SandboxMode     string
 	InternalTimeout time.Duration
 }
 
@@ -43,7 +48,7 @@ func LoadAPIConfig() APIConfig {
 		ArtifactDir:        getEnv("ARTIFACT_DIR", "./var/artifacts"),
 		CSRFSecret:         os.Getenv("CSRF_SECRET"),
 		WorkerServiceToken: os.Getenv("WORKER_SERVICE_TOKEN"),
-		TrustedEnvDigest:   getEnv("TRUSTED_ENV_DIGEST", "gcc-12.2-cpp17-baseline"),
+		TrustedEnvDigest:   getEnv("TRUSTED_ENV_DIGEST", DefaultTrustedEnvDigest),
 		CookieSecure:       getEnv("COOKIE_SECURE", "false") == "true",
 		SessionTTL:         8 * time.Hour,
 	}
@@ -55,6 +60,7 @@ func LoadWorkerConfig() WorkerConfig {
 	if err != nil || slots <= 0 {
 		slots = 2
 	}
+	sandboxMode := strings.ToLower(strings.TrimSpace(getEnv("SANDBOX_MODE", "process")))
 	return WorkerConfig{
 		WorkerID:        getEnv("WORKER_ID", "worker-1"),
 		InternalBaseURL: os.Getenv("INTERNAL_API_BASE_URL"),
@@ -62,6 +68,7 @@ func LoadWorkerConfig() WorkerConfig {
 		RabbitMQURL:     os.Getenv("RABBITMQ_URL"),
 		RabbitMQQueue:   getEnv("RABBITMQ_QUEUE", "judge.submissions"),
 		SlotCount:       slots,
+		SandboxMode:     sandboxMode,
 		InternalTimeout: 15 * time.Second,
 	}
 }

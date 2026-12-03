@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"errors"
-	"log/slog"
 	"os"
 	"os/signal"
 	"strings"
@@ -18,7 +17,7 @@ import (
 // main 为统一服务端启动入口：默认运行完整 API 服务（含公开与内部路由、Outbox 投递与恢复循环），
 // 当环境变量 EMBED_WORKER=true 时，同时在同进程内启动评测执行器，便于单机联调与一体化部署。
 func main() {
-	logger := logging.NewLogger(os.Stdout, parseLogLevel(os.Getenv("LOG_LEVEL")))
+	logger := logging.NewLogger(os.Stdout, logging.ParseLevel(os.Getenv("LOG_LEVEL")))
 	apiCfg := bootstrap.LoadAPIConfig()
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -88,19 +87,6 @@ func main() {
 	if err := bootstrap.RunAPI(ctx, apiCfg, logger); err != nil {
 		logger.Error("server exited with error", "error", err)
 		os.Exit(1)
-	}
-}
-
-func parseLogLevel(raw string) slog.Level {
-	switch strings.ToUpper(strings.TrimSpace(raw)) {
-	case "DEBUG":
-		return slog.LevelDebug
-	case "WARN", "WARNING":
-		return slog.LevelWarn
-	case "ERROR":
-		return slog.LevelError
-	default:
-		return slog.LevelInfo
 	}
 }
 

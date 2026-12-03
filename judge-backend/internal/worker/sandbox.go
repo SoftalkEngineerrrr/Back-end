@@ -118,15 +118,20 @@ type IsolateSandboxAdapter struct {
 	seq       atomic.Uint64
 }
 
-// NewIsolateSandboxAdapter 创建沙箱适配器。
+// NewIsolateSandboxAdapter 使用默认 process 模式创建沙箱适配器。
 func NewIsolateSandboxAdapter(boxIDBase int) *IsolateSandboxAdapter {
-	mode := strings.ToLower(strings.TrimSpace(os.Getenv("SANDBOX_MODE")))
-	if mode == "" {
-		mode = "process"
+	return NewIsolateSandboxAdapterWithMode(boxIDBase, "process")
+}
+
+// NewIsolateSandboxAdapterWithMode 使用显式指定的运行模式（process 或 isolate）创建沙箱适配器。
+func NewIsolateSandboxAdapterWithMode(boxIDBase int, mode string) *IsolateSandboxAdapter {
+	normalized := strings.ToLower(strings.TrimSpace(mode))
+	if normalized == "" {
+		normalized = "process"
 	}
 	return &IsolateSandboxAdapter{
 		boxIDBase: boxIDBase,
-		mode:      mode,
+		mode:      normalized,
 		activePID: make(map[string]int),
 	}
 }

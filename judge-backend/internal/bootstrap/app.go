@@ -176,7 +176,7 @@ func RunWorkerWithConsumer(ctx context.Context, cfg WorkerConfig, customConsumer
 	}
 
 	client := worker.NewHTTPJudgeClient(cfg.InternalBaseURL, cfg.ServiceToken, cfg.InternalTimeout)
-	sandbox := worker.NewIsolateSandboxAdapter(0)
+	sandbox := worker.NewIsolateSandboxAdapterWithMode(0, cfg.SandboxMode)
 	checker := worker.DefaultOutputChecker{}
 	orchestrator := worker.NewJudgeOrchestrator(cfg.WorkerID, client, sandbox, checker, logger)
 	consumer := worker.NewQueueConsumer(cons, orchestrator, cfg.SlotCount, logger)

@@ -10,6 +10,7 @@ import (
 
 	"github.com/jmoiron/sqlx"
 
+	"github.com/SoftalkEngineerrrr/Back-end/internal/bootstrap"
 	"github.com/SoftalkEngineerrrr/Back-end/internal/identity"
 	"github.com/SoftalkEngineerrrr/Back-end/internal/platform/artifact"
 	"github.com/SoftalkEngineerrrr/Back-end/internal/platform/mysql"
@@ -44,7 +45,7 @@ func main() {
 	}
 	envDigest := os.Getenv("TRUSTED_ENV_DIGEST")
 	if envDigest == "" {
-		envDigest = "gcc-12.2-cpp17-baseline"
+		envDigest = bootstrap.DefaultTrustedEnvDigest
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)

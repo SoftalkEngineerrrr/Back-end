@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/jmoiron/sqlx"
@@ -19,6 +20,20 @@ const (
 	submissionIDKey ctxKey = "submissionId"
 	attemptIDKey    ctxKey = "attemptId"
 )
+
+// ParseLevel 将环境变量 LOG_LEVEL 字符串解析为 slog.Level（默认 INFO）。
+func ParseLevel(raw string) slog.Level {
+	switch strings.ToUpper(strings.TrimSpace(raw)) {
+	case "DEBUG":
+		return slog.LevelDebug
+	case "WARN", "WARNING":
+		return slog.LevelWarn
+	case "ERROR":
+		return slog.LevelError
+	default:
+		return slog.LevelInfo
+	}
+}
 
 // NewLogger 创建结构化 JSON slog 日志器（对应 §4.2、§9.2）。
 // 日志严禁记录密码、令牌、完整源码或隐藏测试答案。
