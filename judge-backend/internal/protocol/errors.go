@@ -31,6 +31,7 @@ type AppError struct {
 	Err        error
 }
 
+// Error 返回带业务错误码与消息的字符串表示。
 func (e *AppError) Error() string {
 	if e.Err != nil {
 		return fmt.Sprintf("%s: %s (%v)", e.Code, e.Message, e.Err)
@@ -38,6 +39,7 @@ func (e *AppError) Error() string {
 	return fmt.Sprintf("%s: %s", e.Code, e.Message)
 }
 
+// Unwrap 返回被包装的底层错误，支持 errors.Is/errors.As 链路匹配。
 func (e *AppError) Unwrap() error {
 	return e.Err
 }

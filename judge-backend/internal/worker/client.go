@@ -78,6 +78,7 @@ func (c *HTTPJudgeClient) doJSON(ctx context.Context, method, path string, reqBo
 	return resp.StatusCode, nil
 }
 
+// Claim 向主应用领取处于 CREATED 的活跃评测尝试并获取租约令牌。
 func (c *HTTPJudgeClient) Claim(ctx context.Context, attemptID, workerID string) (*protocol.ClaimResponse, error) {
 	var out protocol.ClaimResponse
 	_, err := c.doJSON(ctx, http.MethodPost, fmt.Sprintf("/internal/v1/attempts/%s/claim", attemptID), protocol.ClaimRequest{WorkerID: workerID}, &out)
@@ -87,6 +88,7 @@ func (c *HTTPJudgeClient) Claim(ctx context.Context, attemptID, workerID string)
 	return &out, nil
 }
 
+// Heartbeat 携带租约令牌向主应用续期当前评测尝试。
 func (c *HTTPJudgeClient) Heartbeat(ctx context.Context, attemptID, leaseToken string) (*protocol.HeartbeatResponse, error) {
 	var out protocol.HeartbeatResponse
 	_, err := c.doJSON(ctx, http.MethodPost, fmt.Sprintf("/internal/v1/attempts/%s/heartbeat", attemptID), protocol.HeartbeatRequest{LeaseToken: leaseToken}, &out)
@@ -96,11 +98,13 @@ func (c *HTTPJudgeClient) Heartbeat(ctx context.Context, attemptID, leaseToken s
 	return &out, nil
 }
 
+// UpdatePhase 上报当前评测尝试的细粒度执行阶段（PREPARING/COMPILING/RUNNING/REPORTING）。
 func (c *HTTPJudgeClient) UpdatePhase(ctx context.Context, attemptID, leaseToken string, phase protocol.JudgePhase) error {
 	_, err := c.doJSON(ctx, http.MethodPost, fmt.Sprintf("/internal/v1/attempts/%s/phase", attemptID), protocol.PhaseUpdateRequest{LeaseToken: leaseToken, Phase: phase}, nil)
 	return err
 }
 
+// DownloadArtifact 携带 X-Lease-Token 从主应用流式下载指定测试点的输入或期望输出制品。
 func (c *HTTPJudgeClient) DownloadArtifact(ctx context.Context, attemptID, caseID string, kind protocol.ArtifactKind, leaseToken string, dst io.Writer) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet,
 		fmt.Sprintf("%s/internal/v1/attempts/%s/artifacts/%s/%s", c.baseURL, attemptID, caseID, kind), nil)
@@ -123,6 +127,7 @@ func (c *HTTPJudgeClient) DownloadArtifact(ctx context.Context, attemptID, caseI
 	return err
 }
 
+// ReportResult 将结构化评测结果及幂等 reportHash 回写至主应用。
 func (c *HTTPJudgeClient) ReportResult(ctx context.Context, attemptID string, req protocol.ResultReportRequest) (*protocol.ResultReportResponse, error) {
 	var out protocol.ResultReportResponse
 	_, err := c.doJSON(ctx, http.MethodPost, fmt.Sprintf("/internal/v1/attempts/%s/result", attemptID), req, &out)
@@ -132,6 +137,7 @@ func (c *HTTPJudgeClient) ReportResult(ctx context.Context, attemptID string, re
 	return &out, nil
 }
 
+// ReportInfraFailure 将沙箱或制品等基础设施故障上报至主应用以触发退避重试。
 func (c *HTTPJudgeClient) ReportInfraFailure(ctx context.Context, attemptID string, req protocol.InfraFailureRequest) error {
 	_, err := c.doJSON(ctx, http.MethodPost, fmt.Sprintf("/internal/v1/attempts/%s/infra-failure", attemptID), req, nil)
 	return err
