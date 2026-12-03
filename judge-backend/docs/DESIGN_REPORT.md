@@ -6,7 +6,7 @@
 
 ## 1. 总体架构与目录映射
 
-后端采用单个 Go Module（`go.mod`）与双二进制入口（`cmd/api` 与 `cmd/worker`）的模块化单体加独立执行器架构（对应 §4.1 方案 B、§4.2 ADR-01/ADR-09、§4.3 P01 逻辑架构包图、§7.5 目录规划）。核心依赖约束如下：
+后端采用单个 Go Module（`go.mod`）与模块化单体加独立执行器架构，提供 4 个二进制入口：`cmd/api`（主应用）、`cmd/worker`（独立评测执行器）、`cmd/server`（单机一体化联调入口，支持 `EMBED_WORKER=true` 与 `memory://` 队列）及 `cmd/seed`（幂等演示数据初始化 CLI）（对应 §4.1 方案 B、§4.2 ADR-01/ADR-09、§4.3 P01 逻辑架构包图、§7.5 目录规划）。核心依赖约束如下：
 
 - **单向依赖原则**：`handler.go`（边界层）仅负责认证解析、DTO 绑定与错误映射；`service.go`（控制层）协调显式事务、锁顺序与窄接口调用；`model.go`（领域层）仅包含纯 Go 结构体与领域规则方法，不引入 `*gin.Context`、MQ 或数据库句柄；`mysql/repository.go`（基础设施实现）封装表级 SQL 与 `RowsAffected()` 检查，禁止跨模块直接读写内部状态。
 - **共享协议隔离**：`internal/protocol` 仅定义枚举、错误码与主应用/Worker 通信 DTO，不导入任何业务实现包（对应 §7.5）。
@@ -248,23 +248,29 @@
 ### 9.1 `internal/worker/client.go`
 
 - `JudgeClient` 接口与 `HTTPJudgeClient` 实现：封装 `Claim`、`Heartbeat`、`UpdatePhase`、`DownloadArtifact`、`ReportResult`、`ReportInfraFailure`（§4.7、§6.2）。
-- **设计理由**：强制 Worker 通过内部 HTTPS 服务凭据访问主应用，物理上不持有主库连接或业务凭据（N01）。
+- **设计理由与当前部署说明**：强制 Worker 通过独立内部端口（`:8081`）与 Service Token 访问主应用，物理上不持有主库连接或业务凭据（N01）。当前 Docker Compose 与本地联调环境中，内网通信使用明文 HTTP（如 `http://api:8081`，依赖隔离的容器内网与独立端口）；生产环境如需跨主机传输，应前置 mTLS/HTTPS 代理或内网 TLS 终止。
 
 ### 9.2 `internal/worker/sandbox.go`
 
-- `SandboxAdapter`（`Compile`, `Run`, `Terminate`）：隔离编译与执行适配器接口及 Linux `isolate` 适配器骨架（D02、ADR-04、§4.8.5）。
-- `OutputChecker`（`Compare`）与 `DefaultOutputChecker`：在可信 Worker 进程中执行 `EXACT`（CRLF->LF 逐字节）与 `TOKENS`（ASCII 空白分词）比对，绝不将期望答案挂载进学生沙箱（§4.8.4、§4.8.5）。
+- `SandboxAdapter`（`Compile`, `Run`, `Terminate`）：多语言（`CPP17`/`C11`/`PY3`/`JAVA17`）编译与执行适配器接口及 `IsolateSandboxAdapter` 实现（D02、ADR-04、§4.8.5）。
+  - **隔离模式现状与已知限制**：默认 `SANDBOX_MODE=process` 使用独立进程组（`Setpgid`）与墙钟/CPU/内存/输出监测；`SANDBOX_MODE=isolate` 已实现 Linux `isolate --cg` 调用与元数据解析代码路径（仅针对 C/C++），但当前 `deploy/Dockerfile.worker` 镜像未安装 `isolate` 且以非 root 用户 `ojworker` 运行，因此现行容器镜像无法启用 `isolate`，`PY3` 与 `JAVA17` 亦会强制回退至 `process` 模式。
+- `OutputChecker`（`Compare`）与 `DefaultOutputChecker`：在可信 Worker 进程中执行 `EXACT`（CRLF->LF 逐字节）与 `TOKENS`（ASCII 空白分词）比对（§4.8.4、§4.8.5）。
+  - **已知安全限制（期望输出位置）**：当前 `JudgeOrchestrator` 将下载的 `.in` 与 `.out` 期望答案统一存放在 `workDir/cases`，与各测试点的运行目录 `workDir/run-*` 相邻。在默认的 `process` 模式下，用户进程与 Worker 处于同一 UID 且无文件系统隔离，因此用户程序理论上可通过相对路径（如 `../cases/*.out`）读取期望答案；生产加固需启用独立 UID/chroot 或完整 `isolate` 沙箱并将期望答案移至用户不可访问目录。
 
 ### 9.3 `internal/worker/orchestrator.go`
 
-- `JudgeOrchestrator.Judge(parentCtx, task)`：严格实现 A02 活动图流程：90 秒 watchdog 上下文 -> `Claim` -> 独立 5 秒心跳 goroutine（失败立即 `cancel()`）-> 下载并校验测试点 SHA-256 -> 隔离编译 -> 按 `ordinal` 顺序逐点执行（首个非 `AC` 立即终止）-> 按 `基础设施错误 > MLE > OLE > TLE > RE > 输出比较` 优先级判定 -> 上报结果 -> `defer` 清理临时目录与进程树（A02、S02、§4.8.4–4.8.5）。
+- `JudgeOrchestrator.Judge(parentCtx, task)`：严格实现 A02 活动图流程：90 秒 watchdog 上下文 -> `Claim` -> 独立 5 秒心跳 goroutine（失败立即 `cancel()`）-> 下载并校验测试点 SHA-256 -> 编译 -> 按 `ordinal` 顺序逐点执行（首个非 `AC` 立即终止）-> 按 `基础设施错误 > MLE > OLE > TLE > RE > 输出比较` 优先级判定 -> 上报结果 -> `defer` 清理临时目录与进程树（A02、S02、§4.8.4–4.8.5）。
 
 ### 9.4 `internal/worker/consumer.go`
 
-- `QueueConsumer`（`NewQueueConsumer`, `Run`）：使用带缓冲 channel（P0 基线容量 2）控制执行槽位，获取空闲槽位后再从 RabbitMQ 领取并派发 `JudgeOrchestrator.Judge`，停机时等待活跃槽位安全退出（P01、§4.2、§4.8.6、§9.2）。
+- `QueueConsumer`（`NewQueueConsumer`, `Run`）：使用带缓冲 channel 控制执行槽位（通过环境变量 `WORKER_SLOTS` 配置，默认容量为 2），获取空闲槽位后再从 RabbitMQ 领取并派发 `JudgeOrchestrator.Judge`，停机时等待活跃槽位安全退出（P01、§4.2、§4.8.6、§9.2）。
 
 ### 9.5 `internal/bootstrap/` 与 `cmd/`
 
-- `internal/bootstrap/config.go`：`APIConfig`、`WorkerConfig`、`LoadAPIConfig()`、`LoadWorkerConfig()`，敏感凭据全部从环境变量注入（§9.1）。
-- `internal/bootstrap/app.go`：`RunAPI` 与 `RunWorker`，完成显式依赖组装、公开/内部双 Gin 服务路由注册、Outbox 与 Recovery 后台监督循环启动，以及基于有界 context 的优雅停机（§4.2、§9.2）。
-- `cmd/api/main.go` 与 `cmd/worker/main.go`：两个独立二进制入口，通过 `signal.NotifyContext` 捕获 `SIGINT`/`SIGTERM` 驱动平滑退出（§7.5、§9.1–9.2）。
+- `internal/bootstrap/config.go`：`APIConfig`、`WorkerConfig`、`LoadAPIConfig()`、`LoadWorkerConfig()`，敏感凭据与运行参数全部从环境变量注入（§9.1）。
+- `internal/bootstrap/app.go`：`RunAPI`、`RunAPIWithPublisher`、`RunWorker`、`RunWorkerWithConsumer`，完成显式依赖组装、公开/内部双 Gin 服务路由注册、Outbox 与 Recovery 后台监督循环启动，以及基于有界 context 的优雅停机（§4.2、§9.2）。
+- 4 个命令入口：
+  - `cmd/api/main.go`：独立主应用服务入口，监听公开端口（`:8080`）与内部端口（`:8081`），捕获 `SIGINT`/`SIGTERM` 驱动平滑退出（§7.5、§9.1–9.2）。
+  - `cmd/worker/main.go`：独立评测执行器入口，通过内部 HTTP 与 RabbitMQ 消费执行任务。
+  - `cmd/server/main.go`：一体化联调入口，支持 `EMBED_WORKER=true` 在同进程内同时运行 API 与 Worker，并在 `RABBITMQ_URL` 为空或 `memory://` 时使用内存队列简化单机联调。
+  - `cmd/seed/main.go`：幂等演示数据初始化 CLI，用于创建演示账户、自编题目（含制品文件）、封存试卷与演示考试（§9.1）。

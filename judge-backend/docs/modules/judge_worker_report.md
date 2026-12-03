@@ -7,7 +7,7 @@
 1. **租约 Fencing 与令牌哈希校验**：Worker 调用 `Claim` 时，服务端生成 32 字节随机 `leaseToken`，仅将明文返回给领取者，数据库仅存 `HashLeaseToken` 计算出的 SHA-256 摘要。后续心跳、阶段上报、制品下载与结果回报均需校验 `active_attempt_id`、`LEASED` 状态、令牌哈希与 `lease_until > dbNow`，彻底拦截过期僵尸 Worker 覆盖新结果（§4.8.3）。
 2. **退避重试与预算控制**：`ReportInfraFailure` 与租约过期恢复按 5 秒、15 秒退避调度，最多自动重试 2 次（`RETRY_WAIT`）；耗尽后收敛为 `FAILED` / `SYSTEM_ERROR`，防止基础设施故障被误判为学生 WA/RE（BR-09）。
 3. **90 秒 Watchdog 与 5 秒心跳取消传播**：`JudgeOrchestrator.Judge` 创建 90 秒超时上下文并启动每 5 秒发送心跳的监督 goroutine；一旦心跳失败立即 `cancel()` 中断编译与沙箱运行，`defer` 统一清理临时目录与进程树（A02、§4.8.5）。
-4. **有界槽位并发控制**：`QueueConsumer` 通过容量为 2 的通道信号量在消费前获取空闲槽位，防止并发过载导致计时失真（§4.8.6）。
+4. **有界槽位并发控制**：`QueueConsumer` 通过带缓冲通道信号量（可通过 `WORKER_SLOTS` 配置，默认容量为 2）在消费前获取空闲槽位，防止并发过载导致计时失真（§4.8.6）。
 
 ---
 
@@ -25,7 +25,7 @@ sequenceDiagram
     participant DB as MySQL
 
     MQ->>C: OutboxMessage (attemptId)
-    C->>C: 获取空闲槽位 (cap=2)
+    C->>C: 获取空闲槽位 (cap=WORKER_SLOTS, 默认 2)
     C->>O: Judge(ctx, msg)
     O->>H: POST /internal/v1/attempts/{id}/claim
     H->>JC: Claim(ctx, attemptID, workerID)
@@ -96,4 +96,4 @@ stateDiagram-v2
   - `client.go`：`JudgeClient` 与 `HTTPJudgeClient` 通过 Bearer Service Token 与 `X-Lease-Token` 与主应用通信。
   - `sandbox.go`：`SandboxAdapter`、`OutputChecker`、`DefaultOutputChecker.Compare`（`EXACT` CRLF->LF 逐字节、`TOKENS` ASCII 分词）与 `IsolateSandboxAdapter`。
   - `orchestrator.go`：`JudgeOrchestrator.Judge` 编排 90s watchdog、5s 心跳、SHA-256 校验、隔离编译、逐点 fail-fast 与 `classifyRunVerdict`（`MLE > OLE > TLE > RE > AC`）。
-  - `consumer.go`：`QueueConsumer.Run` 管理固定 2 槽位并发消费与优雅退出。
+  - `consumer.go`：`QueueConsumer.Run` 管理可配置槽位数（`WORKER_SLOTS`，默认 2）的并发消费与优雅退出。

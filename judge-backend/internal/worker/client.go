@@ -23,7 +23,7 @@ type JudgeClient interface {
 	ReportInfraFailure(ctx context.Context, attemptID string, req protocol.InfraFailureRequest) error
 }
 
-// HTTPJudgeClient 基于内部 HTTPS + Service Token 实现 JudgeClient（对应 N01、§6.2）。
+// HTTPJudgeClient 基于内部 HTTP（或生产内网 HTTPS 代理）+ Service Token 实现 JudgeClient（对应 N01、§6.2）。
 type HTTPJudgeClient struct {
 	baseURL      string
 	serviceToken string

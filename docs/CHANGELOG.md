@@ -18,7 +18,7 @@
 ### M3 — 多语言真实评测引擎与资源限制升级 (2026-12-02)
 - `internal/worker/sandbox.go`：扩展支持 `CPP17`、`C11`、`PY3`、`JAVA17` 四语言隔离编译与受限运行；
 - 进程组执行模式：新增独立进程组（`Setpgid`）防子进程泄漏、实时 stdout 截断检测 `OLE`、基于 `syscall.Rusage` 采集真实 CPU/Wall/峰值内存（兼容 Linux KiB 与 macOS Bytes）、POSIX 终止信号提取 `RE`、超时整组强杀 `TLE`；
-- Linux 生产模式：完整实现 `SANDBOX_MODE=isolate` 下的 `isolate --cg --processes=16` 元数据解析路径；
+- Linux 隔离模式：`SANDBOX_MODE=isolate` 下实现 Linux `isolate --cg --processes=16` 调用与元数据解析代码路径（仅针对 C/C++；当前 Worker 镜像未预装 `isolate` 且以非 root 运行，默认及 PY3/JAVA17 均回退至 `process` 模式）；
 - `internal/worker/sandbox_test.go`：新增 7 类真实判定（AC/WA/CE/TLE/MLE/RE/OLE）与 4 语言真实编译运行测试，`go test -race` 全部通过。
 
 ### M4 — 演示种子数据与 Docker 容器化部署方案 (2026-12-02)
