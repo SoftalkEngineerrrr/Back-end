@@ -48,13 +48,9 @@ type Exam struct {
 	CreatedAt         time.Time               `db:"created_at"`
 }
 
-// ParseAllowedLanguages 解析考试允许的语言列表（空或损坏时回退至 CPP17）。
+// ParseAllowedLanguages 解析考试允许的语言列表（空或损坏时统一回退至 CPP17）。
 func (e *Exam) ParseAllowedLanguages() []protocol.Language {
-	var langs []protocol.Language
-	if err := json.Unmarshal([]byte(e.AllowedLanguages), &langs); err != nil || len(langs) == 0 {
-		return []protocol.Language{protocol.LangCPP17}
-	}
-	return langs
+	return protocol.ParseAllowedLanguages(e.AllowedLanguages)
 }
 
 // ExamMember 对应领域模型 ExamMember 与数据表 exam_member（§3.6、§5.3.9）。
@@ -77,24 +73,12 @@ type ExamRecord struct {
 
 // EffectiveState 按数据库 UTC 时间归一化考试状态（对应 T01 考试状态图、BR-01）。
 func (e *Exam) EffectiveState(dbNow time.Time) protocol.ExamState {
-	if e.State == protocol.ExamScheduled {
-		if !dbNow.Before(e.EndAt) {
-			return protocol.ExamGrading
-		}
-		if !dbNow.Before(e.StartAt) {
-			return protocol.ExamRunning
-		}
-	}
-	if e.State == protocol.ExamRunning && !dbNow.Before(e.EndAt) {
-		return protocol.ExamGrading
-	}
-	return e.State
+	return protocol.EffectiveExamState(e.State, e.StartAt, e.EndAt, dbNow)
 }
 
 // IsSubmissionWindowOpen 校验数据库时间是否处于 [start_at, end_at) 区间且考试已发布（对应 BR-01）。
 func (e *Exam) IsSubmissionWindowOpen(dbNow time.Time) bool {
-	eff := e.EffectiveState(dbNow)
-	return eff == protocol.ExamRunning && !dbNow.Before(e.StartAt) && dbNow.Before(e.EndAt)
+	return protocol.IsExamSubmissionWindowOpen(e.State, e.StartAt, e.EndAt, dbNow)
 }
 
 // CanCancel 判断考试是否可被所属教师取消（对应 T01：仅 DRAFT 或尚未开始的 SCHEDULED）。
@@ -113,7 +97,7 @@ func ValidateExamSchedule(startAt, endAt time.Time) error {
 	if !endAt.After(startAt) {
 		return fmt.Errorf("%w: end_at must be after start_at", protocol.ErrValidation)
 	}
-	if endAt.Sub(startAt) > 8*time.Hour {
+	if endAt.Sub(startAt) > protocol.MaxExamDuration {
 		return fmt.Errorf("%w: exam duration must not exceed 8 hours", protocol.ErrValidation)
 	}
 	return nil

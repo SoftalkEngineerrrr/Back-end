@@ -33,7 +33,7 @@ func NewExamService(db *sqlx.DB, repo ExamRepository, artifacts artifact.Store, 
 		artifacts:          artifacts,
 		audit:              audit,
 		trustedEnvDigest:   trustedEnvDigest,
-		defaultAllowedLang: `["CPP17","C11","PY3","JAVA17"]`,
+		defaultAllowedLang: protocol.DefaultAllowedLanguagesJSON(),
 	}
 }
 
@@ -105,8 +105,8 @@ func (s *ExamService) CreatePaper(ctx context.Context, teacher *protocol.Princip
 
 // UpdatePaperItems 整体替换草稿试卷题项，使用乐观锁 revision 校验（对应 §5.3.6-5.3.7、§6.1 PUT /teacher/papers/{id}/items）。
 func (s *ExamService) UpdatePaperItems(ctx context.Context, teacher *protocol.Principal, paperID uint64, expectedRevision uint32, items []PaperItem) error {
-	if len(items) == 0 || len(items) > 20 {
-		return fmt.Errorf("%w: paper items must be 1..20", protocol.ErrValidation)
+	if len(items) == 0 || len(items) > protocol.MaxPaperItems {
+		return fmt.Errorf("%w: paper items must be 1..%d", protocol.ErrValidation, protocol.MaxPaperItems)
 	}
 	return mysql.WithTx(ctx, s.db, func(tx *sqlx.Tx) error {
 		p, err := s.repo.LockPaperByID(ctx, tx, paperID)

@@ -145,7 +145,7 @@ func (s *ProblemService) GetPublicDetail(ctx context.Context, principal *protoco
 		FeedbackPolicy:  "FULL",
 		HasVisibleCases: len(samples) > 0,
 		OwnerName:       ownerName,
-		Organization:    "软件工程课程组",
+		Organization:    protocol.DefaultOrganization,
 		FullScore:       nil,
 	}, nil
 }

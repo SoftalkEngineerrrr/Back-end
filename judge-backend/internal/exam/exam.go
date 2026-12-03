@@ -2,7 +2,6 @@ package exam
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -484,10 +483,7 @@ func (s *ExamService) GetExamProblemView(ctx context.Context, principal *protoco
 	if err != nil {
 		return nil, err
 	}
-	var allowed []protocol.Language
-	if err := json.Unmarshal([]byte(raw.AllowedLanguages), &allowed); err != nil || len(allowed) == 0 {
-		allowed = []protocol.Language{protocol.LangCPP17}
-	}
+	allowed := protocol.ParseAllowedLanguages(raw.AllowedLanguages)
 	samples := make([]ExamSampleTextDTO, 0, len(raw.Samples))
 	for _, sc := range raw.Samples {
 		samples = append(samples, ExamSampleTextDTO{
@@ -517,7 +513,7 @@ func (s *ExamService) GetExamProblemView(ctx context.Context, principal *protoco
 		FeedbackPolicy:  string(protocol.FeedbackVerdictOnly),
 		HasVisibleCases: len(samples) > 0,
 		OwnerName:       raw.OwnerName,
-		Organization:    "软件工程课程组",
+		Organization:    protocol.DefaultOrganization,
 		FullScore:       &fs,
 	}, nil
 }

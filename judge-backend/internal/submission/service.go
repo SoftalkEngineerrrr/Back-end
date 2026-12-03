@@ -19,6 +19,13 @@ import (
 	"github.com/SoftalkEngineerrrr/Back-end/internal/protocol"
 )
 
+const (
+	outboxScanInterval  = time.Second
+	outboxLeaseDuration = 15 * time.Second
+	outboxBatchSize     = 20
+	outboxRetryDelay    = 5 * time.Second
+)
+
 // SubmissionService 协调代码提交准入、幂等校验、配额串行化与 Outbox 持久化（对应 UC-04、A01、S01、D02）。
 type SubmissionService struct {
 	db        *sqlx.DB
@@ -56,7 +63,7 @@ func (s *SubmissionService) Submit(ctx context.Context, userID uint64, cmd Submi
 			SubmissionID: strconv.FormatUint(existing.ID, 10),
 			Status:       existing.Status,
 			AcceptedAt:   existing.AcceptedAt.UTC(),
-			PollAfterMS:  2000,
+			PollAfterMS:  protocol.DefaultPollAfterMS,
 			RequestID:    reqID,
 		}, nil
 	} else if !errors.Is(err, protocol.ErrNotFound) {
@@ -144,7 +151,7 @@ func (s *SubmissionService) Submit(ctx context.Context, userID uint64, cmd Submi
 		SubmissionID: strconv.FormatUint(created.ID, 10),
 		Status:       created.Status,
 		AcceptedAt:   created.AcceptedAt.UTC(),
-		PollAfterMS:  2000,
+		PollAfterMS:  protocol.DefaultPollAfterMS,
 		RequestID:    reqID,
 	}, nil
 }
@@ -157,8 +164,8 @@ func (s *SubmissionService) EnqueueValidation(
 	language protocol.Language,
 	sourceCode, versionContentHash string,
 ) (uint64, error) {
-	if len(sourceCode) == 0 || len(sourceCode) > 65536 {
-		return 0, fmt.Errorf("%w: reference sourceCode must be 1..65536 bytes", protocol.ErrValidation)
+	if len(sourceCode) == 0 || len(sourceCode) > protocol.MaxSourceCodeBytes {
+		return 0, fmt.Errorf("%w: reference sourceCode must be 1..%d bytes", protocol.ErrValidation, protocol.MaxSourceCodeBytes)
 	}
 	_, _, maxGlobal, globalPending, err := s.repo.LockUserAndGuardForSubmit(ctx, tx, teacherID)
 	if err != nil {
@@ -227,7 +234,7 @@ func (s *AuthorizedQueryService) QuerySubmission(ctx context.Context, principal 
 
 	pollAfter := 0
 	if rec.Status == protocol.SubmissionQueued || rec.Status == protocol.SubmissionRunning || rec.Status == protocol.SubmissionRetryWait {
-		pollAfter = 2000
+		pollAfter = protocol.DefaultPollAfterMS
 	}
 
 	attempts := rec.Attempts
@@ -359,7 +366,7 @@ func NewOutboxPublisher(db *sqlx.DB, repo OutboxRepository, mq rabbitmq.Publishe
 
 // Run 每秒扫描一次待投递事件并在得到 Publisher Confirm 后标记 SENT（对应 §4.8.2）。
 func (p *OutboxPublisher) Run(ctx context.Context) {
-	ticker := time.NewTicker(time.Second)
+	ticker := time.NewTicker(outboxScanInterval)
 	defer ticker.Stop()
 
 	for {
@@ -380,8 +387,8 @@ func (p *OutboxPublisher) PublishOnce(ctx context.Context) {
 		return
 	}
 	token := uuid.NewString()
-	leaseUntil := dbNow.Add(15 * time.Second)
-	events, err := p.repo.ClaimPendingBatch(ctx, token, dbNow, leaseUntil, 20)
+	leaseUntil := dbNow.Add(outboxLeaseDuration)
+	events, err := p.repo.ClaimPendingBatch(ctx, token, dbNow, leaseUntil, outboxBatchSize)
 	if err != nil {
 		p.logger.Error("outbox claim batch failed", "error", err)
 		return
@@ -398,7 +405,7 @@ func (p *OutboxPublisher) PublishOnce(ctx context.Context) {
 		}
 		if err := p.mq.Publish(ctx, msg); err != nil {
 			p.logger.Warn("outbox publish failed, rescheduling", "eventId", ev.ID, "attemptId", ev.JudgeAttemptID, "error", err)
-			nextAt := dbNow.Add(5 * time.Second)
+			nextAt := dbNow.Add(outboxRetryDelay)
 			if rerr := p.repo.RescheduleOnError(ctx, ev.ID, token, nextAt); rerr != nil {
 				p.logger.Warn("outbox reschedule failed", "eventId", ev.ID, "error", rerr)
 			}

@@ -3,7 +3,6 @@ package mysql
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
 	"errors"
 	"strconv"
 	"time"
@@ -150,10 +149,8 @@ func (r *Repository) resolveExamForSubmit(ctx context.Context, tx *sqlx.Tx, user
 	if item.ContentHash == nil {
 		return &submission.ResolvedContext{HasProblemAccess: false}, nil
 	}
-	var allowed []protocol.Language
-	_ = json.Unmarshal([]byte(ex.AllowedLanguages), &allowed)
-	windowOpen := (ex.State == protocol.ExamScheduled || ex.State == protocol.ExamRunning) &&
-		!dbNow.Before(ex.StartAt) && dbNow.Before(ex.EndAt)
+	allowed := protocol.ParseAllowedLanguages(ex.AllowedLanguages)
+	windowOpen := protocol.IsExamSubmissionWindowOpen(ex.State, ex.StartAt, ex.EndAt, dbNow)
 
 	return &submission.ResolvedContext{
 		ContextType:        protocol.ContextExam,

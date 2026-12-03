@@ -338,8 +338,8 @@ func ensureExam(ctx context.Context, db *sqlx.DB, ownerID, paperID uint64, title
 	err := mysql.WithTx(ctx, db, func(tx *sqlx.Tx) error {
 		res, err := tx.ExecContext(ctx, `
 			INSERT INTO exam (owner_id, paper_id, title, state, start_at, end_at, environment_digest, allowed_languages, feedback_policy)
-			VALUES (?, ?, ?, 'SCHEDULED', ?, ?, ?, '["CPP17","C11","PY3","JAVA17"]', 'VERDICT_ONLY')`,
-			ownerID, paperID, title, startAt.UTC(), endAt.UTC(), envDigest)
+			VALUES (?, ?, ?, 'SCHEDULED', ?, ?, ?, ?, 'VERDICT_ONLY')`,
+			ownerID, paperID, title, startAt.UTC(), endAt.UTC(), envDigest, protocol.DefaultAllowedLanguagesJSON())
 		if err != nil {
 			return err
 		}

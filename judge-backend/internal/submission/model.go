@@ -108,8 +108,8 @@ type SubmissionPolicy struct{}
 // Validate 按 D1..D7 顺序执行纯函数校验（对应 §8.2 BP-01..BP-08）。
 func (SubmissionPolicy) Validate(cmd SubmitCommand, ctx SubmissionAuthContext, dbNow time.Time) error {
 	// D1: 参数合法？(源码 UTF-8 1..65536 字节，语言在受支持集合中)
-	if len(cmd.SourceCode) == 0 || len(cmd.SourceCode) > 65536 || strings.TrimSpace(cmd.SourceCode) == "" {
-		return fmt.Errorf("%w: sourceCode must be 1..65536 bytes", protocol.ErrValidation)
+	if len(cmd.SourceCode) == 0 || len(cmd.SourceCode) > protocol.MaxSourceCodeBytes || strings.TrimSpace(cmd.SourceCode) == "" {
+		return fmt.Errorf("%w: sourceCode must be 1..%d bytes", protocol.ErrValidation, protocol.MaxSourceCodeBytes)
 	}
 	if !protocol.IsSupportedLanguage(cmd.Language) {
 		return fmt.Errorf("%w: unsupported language", protocol.ErrValidation)
@@ -140,10 +140,10 @@ func (SubmissionPolicy) Validate(cmd SubmitCommand, ctx SubmissionAuthContext, d
 		}
 	}
 	// D7: 配额与间隔允许？(单用户最多 3 个非终态、最短 2 秒间隔、全局 < max_pending，对应 NFR-02、§4.8.6)
-	if ctx.UserPendingCount >= 3 {
+	if ctx.UserPendingCount >= protocol.MaxUserPendingSubmissions {
 		return protocol.ErrRateLimited
 	}
-	if ctx.LastSubmitAt != nil && dbNow.Sub(*ctx.LastSubmitAt) < 2*time.Second {
+	if ctx.LastSubmitAt != nil && dbNow.Sub(*ctx.LastSubmitAt) < protocol.MinSubmitInterval {
 		return protocol.ErrRateLimited
 	}
 	if ctx.MaxGlobalPending > 0 && ctx.GlobalPendingCount >= ctx.MaxGlobalPending {
