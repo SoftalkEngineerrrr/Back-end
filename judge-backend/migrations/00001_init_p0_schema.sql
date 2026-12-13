@@ -208,6 +208,7 @@ CREATE TABLE IF NOT EXISTS submission (
     PRIMARY KEY (id),
     UNIQUE KEY UQ_submission_idempotency (user_id, idempotency_key),
     KEY IX_submission_user (user_id, id, accepted_at),
+    KEY IX_submission_user_status (user_id, status),
     KEY IX_submission_status (status, updated_at, id),
     KEY IX_submission_retry (status, retry_at),
     KEY IX_submission_exam (exam_record_id, paper_item_id, status),
@@ -291,6 +292,7 @@ CREATE TABLE IF NOT EXISTS outbox_event (
     PRIMARY KEY (id),
     KEY IX_outbox_pending (status, next_publish_at),
     KEY IX_outbox_lease (status, publish_lease_until),
+    KEY IX_outbox_token (publish_token),
     KEY IX_outbox_attempt (judge_attempt_id, id),
     CONSTRAINT fk_outbox_attempt FOREIGN KEY (judge_attempt_id) REFERENCES judge_attempt (id) ON DELETE RESTRICT,
     CONSTRAINT chk_outbox_status CHECK (status IN ('PENDING', 'PUBLISHING', 'SENT'))

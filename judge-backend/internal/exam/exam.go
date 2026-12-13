@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"strconv"
 	"strings"
 	"time"
@@ -18,13 +19,17 @@ import (
 
 // CreateExam 创建草稿考试并绑定自己的试卷与受信任编译环境摘要（对应 UC-06、§6.1 POST /teacher/exams）。
 func (s *ExamService) CreateExam(ctx context.Context, teacher *protocol.Principal, paperID uint64, title string, startAt, endAt time.Time) (*Exam, error) {
+	trimmedTitle := strings.TrimSpace(title)
+	if trimmedTitle == "" || len(trimmedTitle) > 200 {
+		return nil, fmt.Errorf("%w: invalid exam title", protocol.ErrValidation)
+	}
 	if err := ValidateExamSchedule(startAt, endAt); err != nil {
 		return nil, err
 	}
 	e := &Exam{
 		OwnerID:           teacher.UserID,
 		PaperID:           paperID,
-		Title:             title,
+		Title:             trimmedTitle,
 		State:             protocol.ExamDraft,
 		StartAt:           startAt.UTC(),
 		EndAt:             endAt.UTC(),
@@ -109,7 +114,7 @@ func (s *ExamService) CheckExamPublish(ctx context.Context, actor *protocol.Prin
 		return nil, protocol.ErrNotFound
 	}
 	issues := collectExamStateAndScheduleIssues(e, dbNow)
-	paperIssues, err := s.collectPaperPublishIssues(ctx, e.PaperID)
+	paperIssues, err := s.collectPaperPublishIssues(ctx, actor, e.PaperID)
 	if err != nil {
 		return nil, err
 	}
@@ -161,12 +166,12 @@ func collectExamStateAndScheduleIssues(e *Exam, dbNow time.Time) []ExamPublishCh
 	return issues
 }
 
-func (s *ExamService) collectPaperPublishIssues(ctx context.Context, paperID uint64) ([]ExamPublishCheckIssue, error) {
-	total, distinctProblems, readyCount, err := s.repo.CountDistinctProblemsInPaper(ctx, s.db, paperID)
+func (s *ExamService) collectPaperPublishIssues(ctx context.Context, actor *protocol.Principal, paperID uint64) ([]ExamPublishCheckIssue, error) {
+	audits, err := s.repo.ListPaperProblemAudits(ctx, s.db, paperID)
 	if err != nil {
 		return nil, err
 	}
-	if total == 0 {
+	if len(audits) == 0 {
 		return []ExamPublishCheckIssue{{
 			Level:   "error",
 			Code:    "EMPTY_PAPER",
@@ -174,18 +179,59 @@ func (s *ExamService) collectPaperPublishIssues(ctx context.Context, paperID uin
 		}}, nil
 	}
 	var issues []ExamPublishCheckIssue
-	if total != distinctProblems {
+	seenProblems := make(map[uint64]struct{}, len(audits))
+	var duplicateProblem, notReady, inaccessible, hasPublic bool
+	var totalCents int64
+	isAdmin := actor != nil && actor.Role == protocol.RoleAdmin
+	for _, a := range audits {
+		if _, dup := seenProblems[a.ProblemID]; dup {
+			duplicateProblem = true
+		}
+		seenProblems[a.ProblemID] = struct{}{}
+		if a.VersionStatus != protocol.VersionReady {
+			notReady = true
+		}
+		if a.ProblemStatus != protocol.ProblemActive || (!isAdmin && a.Visibility != protocol.VisibilityPublic && (actor == nil || a.OwnerID != actor.UserID)) {
+			inaccessible = true
+		}
+		if a.Visibility == protocol.VisibilityPublic {
+			hasPublic = true
+		}
+		totalCents += parseScoreCents(a.FullScore)
+	}
+	if duplicateProblem {
 		issues = append(issues, ExamPublishCheckIssue{
 			Level:   "error",
 			Code:    "DUPLICATE_PROBLEM",
 			Message: "试卷中存在重复题目（同一题的不同版本不能重复入卷）",
 		})
 	}
-	if total != readyCount {
+	if notReady {
 		issues = append(issues, ExamPublishCheckIssue{
 			Level:   "error",
 			Code:    "VERSION_NOT_READY",
 			Message: "试卷中存在尚未通过校验的题目版本（必须全部为 READY）",
+		})
+	}
+	if inaccessible {
+		issues = append(issues, ExamPublishCheckIssue{
+			Level:   "error",
+			Code:    "INACCESSIBLE_PROBLEM",
+			Message: "试卷中包含已归档或无权使用的他人私有题目",
+		})
+	}
+	if totalCents > protocol.MaxPaperTotalScoreCents {
+		issues = append(issues, ExamPublishCheckIssue{
+			Level:   "error",
+			Code:    "TOTAL_SCORE_EXCEEDED",
+			Message: "试卷总分超过系统上限 10000.00，请调整各题分值",
+		})
+	}
+	if hasPublic {
+		issues = append(issues, ExamPublishCheckIssue{
+			Level:   "warn",
+			Code:    "PUBLIC_PROBLEM_IN_EXAM",
+			Message: "试卷包含公开题库（PUBLIC）题目：考生可能通过练习模式获取样例差异，正式考试建议使用私有（PRIVATE）题目（ISSUE-007）",
 		})
 	}
 	return issues, nil
@@ -209,6 +255,9 @@ func (s *ExamService) SetExamMembers(ctx context.Context, teacher *protocol.Prin
 		}
 		if e.State != protocol.ExamDraft {
 			return fmt.Errorf("%w: exam members are frozen after publish", protocol.ErrConflict)
+		}
+		if err := s.repo.VerifyActiveUsersExist(ctx, tx, userIDs); err != nil {
+			return err
 		}
 		return s.repo.ReplaceExamMembers(ctx, tx, examID, userIDs)
 	})
@@ -250,12 +299,33 @@ func (s *ExamService) PublishExam(ctx context.Context, teacher *protocol.Princip
 		if !canManageExamOwner(teacher, p.OwnerID) {
 			return protocol.ErrNotFound
 		}
-		total, distinctProblems, readyCount, err := s.repo.CountDistinctProblemsInPaper(ctx, tx, p.ID)
+		audits, err := s.repo.ListPaperProblemAudits(ctx, tx, p.ID)
 		if err != nil {
 			return err
 		}
-		if total == 0 || total != distinctProblems || total != readyCount {
+		if len(audits) == 0 {
 			return fmt.Errorf("%w: paper must contain non-empty distinct READY problems", protocol.ErrValidation)
+		}
+		seenProblems := make(map[uint64]struct{}, len(audits))
+		var totalCents int64
+		isAdmin := teacher.Role == protocol.RoleAdmin
+		for _, a := range audits {
+			if _, dup := seenProblems[a.ProblemID]; dup {
+				return fmt.Errorf("%w: paper contains duplicate problem", protocol.ErrValidation)
+			}
+			seenProblems[a.ProblemID] = struct{}{}
+			if a.VersionStatus != protocol.VersionReady {
+				return fmt.Errorf("%w: paper must contain only READY problem versions", protocol.ErrValidation)
+			}
+			// ISSUE-004: 发布考试前二次复核全部题目对当前教师合法可见且未归档
+			if a.ProblemStatus != protocol.ProblemActive || (!isAdmin && a.Visibility != protocol.VisibilityPublic && a.OwnerID != teacher.UserID) {
+				return protocol.ErrNotFound
+			}
+			totalCents += parseScoreCents(a.FullScore)
+		}
+		// ISSUE-006: 校验试卷总分不超过 exam_record.total_score 上限 10000.00
+		if totalCents > protocol.MaxPaperTotalScoreCents {
+			return fmt.Errorf("%w: paper total score exceeds 10000.00", protocol.ErrValidation)
 		}
 		memberCount, err := s.repo.CountExamMembers(ctx, tx, examID)
 		if err != nil {
@@ -347,7 +417,7 @@ func (s *ExamService) GetExamDetail(ctx context.Context, principal *protocol.Pri
 	if err != nil {
 		return nil, err
 	}
-	if !isOwnerOrAdmin && !isMember {
+	if !isOwnerOrAdmin && (!isMember || e.State == protocol.ExamDraft) {
 		return nil, protocol.ErrNotFound
 	}
 	paperTitle, ownerName, memberCount, err := s.repo.FindExamMeta(ctx, examID)
@@ -413,7 +483,7 @@ func (s *ExamService) loadViewerExamStatus(ctx context.Context, examID, userID u
 	return entered, nil
 }
 
-// EnterExam 校验名单、服务端时间与状态后，幂等创建或复用唯一 exam_record 并返回试卷项（对应 UC-07、S05）。
+// EnterExam 校验名单、服务端时间与状态后，仅在 RUNNING 状态幂等创建或复用唯一 exam_record 并返回试卷项（对应 UC-07、S05、ISSUE-007）。
 func (s *ExamService) EnterExam(ctx context.Context, principal *protocol.Principal, examID uint64) (*ExamRecord, []PaperItem, protocol.ExamState, time.Time, error) {
 	var rec *ExamRecord
 	var items []PaperItem
@@ -425,12 +495,12 @@ func (s *ExamService) EnterExam(ctx context.Context, principal *protocol.Princip
 		if err != nil {
 			return err
 		}
-		e, err := s.repo.FindExamByID(ctx, examID)
+		e, err := s.repo.LockExamByID(ctx, tx, examID)
 		if err != nil {
 			if errors.Is(err, protocol.ErrNotFound) {
 				return protocol.ErrNotFound
 			}
-			return fmt.Errorf("find exam: %w", err)
+			return fmt.Errorf("lock exam: %w", err)
 		}
 		isMember, err := s.repo.IsExamMember(ctx, tx, examID, principal.UserID)
 		if err != nil {
@@ -440,8 +510,9 @@ func (s *ExamService) EnterExam(ctx context.Context, principal *protocol.Princip
 			return protocol.ErrForbidden
 		}
 		eff = e.EffectiveState(dbNow)
-		if eff == protocol.ExamDraft || eff == protocol.ExamScheduled || eff == protocol.ExamCanceled {
-			return fmt.Errorf("%w: exam has not started", protocol.ErrExamNotActive)
+		// ISSUE-007: 白名单仅放行 RUNNING 状态，禁止未开考或闭卷后（GRADING/CLOSED）伪造 joined_at
+		if eff != protocol.ExamRunning {
+			return fmt.Errorf("%w: exam is not in RUNNING state (%s)", protocol.ErrExamNotActive, eff)
 		}
 		rec, err = s.repo.UpsertExamRecordOnEnter(ctx, tx, examID, principal.UserID, dbNow)
 		if err != nil {
@@ -524,12 +595,14 @@ func (s *ExamService) readSampleText(ctx context.Context, key string) string {
 	}
 	rc, err := s.artifacts.Open(ctx, key)
 	if err != nil {
+		slog.Warn("open exam sample artifact failed", "objectKey", key, "requestId", logging.RequestIDFromContext(ctx), "error", err)
 		return ""
 	}
 	defer rc.Close()
-	b, err := io.ReadAll(io.LimitReader(rc, 64*1024))
+	b, err := io.ReadAll(io.LimitReader(rc, 64*1024+4))
 	if err != nil {
+		slog.Warn("read exam sample artifact failed", "objectKey", key, "requestId", logging.RequestIDFromContext(ctx), "error", err)
 		return ""
 	}
-	return string(b)
+	return protocol.TruncateUTF8Bytes(string(b), 64*1024)
 }

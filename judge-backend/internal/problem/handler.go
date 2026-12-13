@@ -64,10 +64,16 @@ func (h *ProblemHandler) GetPublic(c *gin.Context) {
 func (h *ProblemHandler) ListTeacherProblems(c *gin.Context) {
 	teacher, _ := httpx.PrincipalFromGin(c)
 	page, size := httpx.ParsePage(c)
+	var diff *protocol.Difficulty
+	if raw := strings.TrimSpace(c.Query("difficulty")); raw != "" {
+		d := protocol.Difficulty(raw)
+		diff = &d
+	}
 	items, total, err := h.svc.ListTeacherProblems(c.Request.Context(), teacher, ProblemFilter{
-		Keyword: c.Query("keyword"),
-		Page:    page,
-		Size:    size,
+		Keyword:    c.Query("keyword"),
+		Difficulty: diff,
+		Page:       page,
+		Size:       size,
 	})
 	if err != nil {
 		httpx.RespondError(c, err)

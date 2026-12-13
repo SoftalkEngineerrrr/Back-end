@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/go-sql-driver/mysql"
 	"github.com/jmoiron/sqlx"
 
 	"github.com/SoftalkEngineerrrr/Back-end/internal/identity"
@@ -79,6 +80,10 @@ func (r *Repository) Create(ctx context.Context, ext sqlx.ExecerContext, u *iden
 		VALUES (?, ?, ?, ?, ?)`
 	res, err := ext.ExecContext(ctx, q, u.Username, u.DisplayName, u.PasswordHash, u.Role, u.Status)
 	if err != nil {
+		var mysqlErr *mysql.MySQLError
+		if errors.As(err, &mysqlErr) && mysqlErr.Number == 1062 {
+			return 0, fmt.Errorf("%w: username already exists", protocol.ErrConflict)
+		}
 		return 0, fmt.Errorf("insert app_user: %w", err)
 	}
 	id, err := res.LastInsertId()

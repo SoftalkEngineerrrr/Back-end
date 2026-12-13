@@ -89,5 +89,5 @@ type JudgeRepository interface {
 	RepublishOutboxForAttempt(ctx context.Context, tx *sqlx.Tx, attemptID uint64, dbNow time.Time) error
 
 	ListTasks(ctx context.Context, filter TaskFilter) ([]AdminTaskSummary, int64, error)
-	RecoverFailedSubmission(ctx context.Context, tx *sqlx.Tx, submissionID uint64, dbNow time.Time) (newAttemptID uint64, attemptNo uint32, alreadyRecovered bool, err error)
+	RecoverFailedSubmission(ctx context.Context, tx *sqlx.Tx, submissionID uint64, idempotencyKey, reason string, dbNow time.Time) (newAttemptID uint64, attemptNo uint32, currentStatus protocol.SubmissionStatus, alreadyRecovered bool, err error)
 }

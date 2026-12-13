@@ -86,14 +86,20 @@ func (h *QueryHandler) List(c *gin.Context) {
 
 	var examID, problemID *uint64
 	if raw := strings.TrimSpace(c.Query("examId")); raw != "" {
-		if id, err := strconv.ParseUint(raw, 10, 64); err == nil {
-			examID = &id
+		id, err := strconv.ParseUint(raw, 10, 64)
+		if err != nil {
+			httpx.RespondError(c, protocol.ErrValidation)
+			return
 		}
+		examID = &id
 	}
 	if raw := strings.TrimSpace(c.Query("problemId")); raw != "" {
-		if id, err := strconv.ParseUint(raw, 10, 64); err == nil {
-			problemID = &id
+		id, err := strconv.ParseUint(raw, 10, 64)
+		if err != nil {
+			httpx.RespondError(c, protocol.ErrValidation)
+			return
 		}
+		problemID = &id
 	}
 	var ctxType *protocol.ContextType
 	if raw := strings.TrimSpace(c.Query("context")); raw != "" {

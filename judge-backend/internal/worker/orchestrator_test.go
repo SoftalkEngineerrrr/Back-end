@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"net/http"
 	"os"
 	"path/filepath"
 	"sync"
@@ -22,13 +23,17 @@ func sha256Hex(s string) string {
 }
 
 type fakeJudgeClient struct {
-	mu           sync.Mutex
-	claimResp    *protocol.ClaimResponse
-	claimErr     error
-	artifacts    map[string]string // key: caseID + ":" + kind
-	phases       []protocol.JudgePhase
-	finalReports []protocol.ResultReportRequest
-	infraReports []protocol.InfraFailureRequest
+	mu               sync.Mutex
+	claimResp        *protocol.ClaimResponse
+	claimErr         error
+	artifacts        map[string]string // key: caseID + ":" + kind
+	downloadErr      error
+	downloadLog      []string
+	phases           []protocol.JudgePhase
+	finalReports     []protocol.ResultReportRequest
+	infraReports     []protocol.InfraFailureRequest
+	infraReportCtxOk []bool
+	onDownload       func(caseID string, kind protocol.ArtifactKind)
 }
 
 func (f *fakeJudgeClient) Claim(_ context.Context, _, _ string) (*protocol.ClaimResponse, error) {
@@ -50,6 +55,17 @@ func (f *fakeJudgeClient) UpdatePhase(_ context.Context, _, _ string, phase prot
 }
 
 func (f *fakeJudgeClient) DownloadArtifact(_ context.Context, _, caseID string, kind protocol.ArtifactKind, _ string, dst io.Writer) error {
+	f.mu.Lock()
+	f.downloadLog = append(f.downloadLog, caseID+":"+string(kind))
+	cb := f.onDownload
+	dlErr := f.downloadErr
+	f.mu.Unlock()
+	if cb != nil {
+		cb(caseID, kind)
+	}
+	if dlErr != nil {
+		return dlErr
+	}
 	content, ok := f.artifacts[caseID+":"+string(kind)]
 	if !ok {
 		return errors.New("artifact not found")
@@ -65,25 +81,33 @@ func (f *fakeJudgeClient) ReportResult(_ context.Context, _ string, req protocol
 	return &protocol.ResultReportResponse{Status: "accepted"}, nil
 }
 
-func (f *fakeJudgeClient) ReportInfraFailure(_ context.Context, _ string, req protocol.InfraFailureRequest) error {
+func (f *fakeJudgeClient) ReportInfraFailure(ctx context.Context, _ string, req protocol.InfraFailureRequest) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.infraReports = append(f.infraReports, req)
+	f.infraReportCtxOk = append(f.infraReportCtxOk, ctx.Err() == nil)
 	return nil
 }
 
 type fakeSandbox struct {
 	compileFn func(workDir string) (*CompileResult, error)
 	runFn     func(callIdx int, workDir string) (*RunResult, error)
+	runCtxFn  func(ctx context.Context, callIdx int, workDir string) (*RunResult, error)
 	runCalls  int
 }
 
 func (s *fakeSandbox) Compile(_ context.Context, workDir string, _ protocol.Language, _, _ string) (*CompileResult, error) {
+	if s.compileFn == nil {
+		return &CompileResult{Succeeded: true, BinaryPath: filepath.Join(workDir, "main")}, nil
+	}
 	return s.compileFn(workDir)
 }
 
-func (s *fakeSandbox) Run(_ context.Context, workDir, _, _ string, _ protocol.ExecutionLimits) (*RunResult, error) {
+func (s *fakeSandbox) Run(ctx context.Context, workDir, _, _ string, _ protocol.ExecutionLimits) (*RunResult, error) {
 	s.runCalls++
+	if s.runCtxFn != nil {
+		return s.runCtxFn(ctx, s.runCalls, workDir)
+	}
 	return s.runFn(s.runCalls, workDir)
 }
 
@@ -167,6 +191,76 @@ func TestJudgeOrchestrator_AC(t *testing.T) {
 	}
 }
 
+func TestJudgeOrchestrator_CompileBeforeDownload_And_NoDownloadOnCE(t *testing.T) {
+	t.Run("compile before any download, expected downloaded only after run", func(t *testing.T) {
+		claimResp, artifacts := newBaseClaimResponse()
+		var events []string
+		var mu sync.Mutex
+		record := func(ev string) {
+			mu.Lock()
+			events = append(events, ev)
+			mu.Unlock()
+		}
+
+		client := &fakeJudgeClient{
+			claimResp: claimResp,
+			artifacts: artifacts,
+			onDownload: func(caseID string, kind protocol.ArtifactKind) {
+				record("download:" + caseID + ":" + string(kind))
+			},
+		}
+		outputs := []string{"3\n", "30\n", "10\n"}
+		sandbox := &fakeSandbox{
+			compileFn: func(workDir string) (*CompileResult, error) {
+				record("compile")
+				return &CompileResult{Succeeded: true, BinaryPath: filepath.Join(workDir, "main")}, nil
+			},
+			runFn: func(callIdx int, workDir string) (*RunResult, error) {
+				record("run:" + claimResp.TestCases[callIdx-1].TestCaseID)
+				outPath, err := writeFakeStdout(workDir, outputs[callIdx-1])
+				return &RunResult{OutputPath: outPath}, err
+			},
+		}
+
+		orch := NewJudgeOrchestrator("w-test", client, sandbox, DefaultOutputChecker{}, discardLogger())
+		if err := orch.Judge(context.Background(), protocol.OutboxMessage{AttemptID: "100"}); err != nil {
+			t.Fatalf("Judge failed: %v", err)
+		}
+
+		want := []string{
+			"compile",
+			"download:1:input", "run:1", "download:1:expected",
+			"download:2:input", "run:2", "download:2:expected",
+			"download:3:input", "run:3", "download:3:expected",
+		}
+		if len(events) != len(want) {
+			t.Fatalf("events = %v, want %v", events, want)
+		}
+		for i := range want {
+			if events[i] != want[i] {
+				t.Fatalf("event[%d] = %s, want %s (full=%v)", i, events[i], want[i], events)
+			}
+		}
+	})
+
+	t.Run("CE triggers zero artifact downloads", func(t *testing.T) {
+		claimResp, artifacts := newBaseClaimResponse()
+		client := &fakeJudgeClient{claimResp: claimResp, artifacts: artifacts}
+		sandbox := &fakeSandbox{
+			compileFn: func(_ string) (*CompileResult, error) {
+				return &CompileResult{Succeeded: false, CompileLog: "syntax error"}, nil
+			},
+		}
+		orch := NewJudgeOrchestrator("w-test", client, sandbox, DefaultOutputChecker{}, discardLogger())
+		if err := orch.Judge(context.Background(), protocol.OutboxMessage{AttemptID: "100"}); err != nil {
+			t.Fatalf("Judge failed: %v", err)
+		}
+		if len(client.downloadLog) != 0 {
+			t.Fatalf("expected 0 artifact downloads on CE, got %v", client.downloadLog)
+		}
+	})
+}
+
 func TestJudgeOrchestrator_FirstFailureVerdict(t *testing.T) {
 	claimResp, artifacts := newBaseClaimResponse()
 	client := &fakeJudgeClient{claimResp: claimResp, artifacts: artifacts}
@@ -232,6 +326,63 @@ func TestJudgeOrchestrator_CompileError(t *testing.T) {
 	}
 }
 
+func TestJudgeOrchestrator_ClaimErrorClassification(t *testing.T) {
+	tests := []struct {
+		name    string
+		err     error
+		wantErr bool
+	}{
+		{"404 terminal discard", &APIError{StatusCode: http.StatusNotFound}, false},
+		{"409 already claimed discard", &APIError{StatusCode: http.StatusConflict}, false},
+		{"503 transient retry", &APIError{StatusCode: http.StatusServiceUnavailable}, true},
+		{"500 transient retry", &APIError{StatusCode: http.StatusInternalServerError}, true},
+		{"network error transient retry", errors.New("connection refused"), true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			client := &fakeJudgeClient{claimErr: tc.err}
+			orch := NewJudgeOrchestrator("w-test", client, &fakeSandbox{}, DefaultOutputChecker{}, discardLogger())
+			err := orch.Judge(context.Background(), protocol.OutboxMessage{AttemptID: "100"})
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("Judge() err=%v, wantErr=%v", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestJudgeOrchestrator_ParentCancel_ReportsInfraWithFreshCtx_NotTLE(t *testing.T) {
+	claimResp, artifacts := newBaseClaimResponse()
+	client := &fakeJudgeClient{claimResp: claimResp, artifacts: artifacts}
+
+	parentCtx, parentCancel := context.WithCancel(context.Background())
+	sandbox := &fakeSandbox{
+		compileFn: func(workDir string) (*CompileResult, error) {
+			return &CompileResult{Succeeded: true, BinaryPath: filepath.Join(workDir, "main")}, nil
+		},
+		runCtxFn: func(ctx context.Context, _ int, _ string) (*RunResult, error) {
+			parentCancel()
+			<-ctx.Done()
+			// 即使底层误设 HitTLE=true，编排器在发现 ctx.Err()!=nil 后也必须上报 InfraFailure 而非 TLE。
+			return &RunResult{HitTLE: true}, nil
+		},
+	}
+
+	orch := NewJudgeOrchestrator("w-test", client, sandbox, DefaultOutputChecker{}, discardLogger())
+	err := orch.Judge(parentCtx, protocol.OutboxMessage{AttemptID: "100"})
+	if err == nil {
+		t.Fatal("expected error when parentCtx canceled")
+	}
+	if len(client.finalReports) != 0 {
+		t.Fatalf("must NEVER submit student verdict (TLE) on worker shutdown, got %+v", client.finalReports)
+	}
+	if len(client.infraReports) != 1 || client.infraReports[0].InfraErrorCode != "WORKER_CONTEXT_CANCELED" {
+		t.Fatalf("expected WORKER_CONTEXT_CANCELED infra report, got %+v", client.infraReports)
+	}
+	if len(client.infraReportCtxOk) != 1 || !client.infraReportCtxOk[0] {
+		t.Fatal("ReportInfraFailure must be called with a fresh non-canceled context")
+	}
+}
+
 func TestJudgeOrchestrator_InfraFailure(t *testing.T) {
 	t.Run("compile infra failure", func(t *testing.T) {
 		claimResp, artifacts := newBaseClaimResponse()
@@ -257,13 +408,38 @@ func TestJudgeOrchestrator_InfraFailure(t *testing.T) {
 		claimResp, artifacts := newBaseClaimResponse()
 		artifacts["1:input"] = "corrupted-payload"
 		client := &fakeJudgeClient{claimResp: claimResp, artifacts: artifacts}
-		sandbox := &fakeSandbox{}
+		sandbox := &fakeSandbox{
+			compileFn: func(workDir string) (*CompileResult, error) {
+				return &CompileResult{Succeeded: true, BinaryPath: filepath.Join(workDir, "main")}, nil
+			},
+		}
 		orch := NewJudgeOrchestrator("w-test", client, sandbox, DefaultOutputChecker{}, discardLogger())
 		if err := orch.Judge(context.Background(), protocol.OutboxMessage{AttemptID: "100"}); err == nil {
 			t.Fatal("expected error on artifact hash mismatch")
 		}
 		if len(client.infraReports) != 1 || client.infraReports[0].InfraErrorCode != "ARTIFACT_HASH_MISMATCH" {
 			t.Errorf("expected ARTIFACT_HASH_MISMATCH infra report, got %+v", client.infraReports)
+		}
+	})
+
+	t.Run("artifact download failure distinct from hash mismatch", func(t *testing.T) {
+		claimResp, artifacts := newBaseClaimResponse()
+		client := &fakeJudgeClient{
+			claimResp:   claimResp,
+			artifacts:   artifacts,
+			downloadErr: errors.New("connection reset by peer"),
+		}
+		sandbox := &fakeSandbox{
+			compileFn: func(workDir string) (*CompileResult, error) {
+				return &CompileResult{Succeeded: true, BinaryPath: filepath.Join(workDir, "main")}, nil
+			},
+		}
+		orch := NewJudgeOrchestrator("w-test", client, sandbox, DefaultOutputChecker{}, discardLogger())
+		if err := orch.Judge(context.Background(), protocol.OutboxMessage{AttemptID: "100"}); err == nil {
+			t.Fatal("expected error on artifact download failure")
+		}
+		if len(client.infraReports) != 1 || client.infraReports[0].InfraErrorCode != "ARTIFACT_DOWNLOAD_FAILED" {
+			t.Errorf("expected ARTIFACT_DOWNLOAD_FAILED infra report, got %+v", client.infraReports)
 		}
 	})
 
@@ -287,6 +463,27 @@ func TestJudgeOrchestrator_InfraFailure(t *testing.T) {
 		}
 		if len(client.infraReports) != 1 || client.infraReports[0].InfraErrorCode != "ISOLATE_INIT_FAILED" {
 			t.Errorf("expected ISOLATE_INIT_FAILED infra report, got %+v", client.infraReports)
+		}
+	})
+
+	t.Run("zero test cases reports NO_TEST_CASES infra failure instead of AC", func(t *testing.T) {
+		claimResp, artifacts := newBaseClaimResponse()
+		claimResp.TestCases = nil
+		client := &fakeJudgeClient{claimResp: claimResp, artifacts: artifacts}
+		sandbox := &fakeSandbox{
+			compileFn: func(workDir string) (*CompileResult, error) {
+				return &CompileResult{Succeeded: true, BinaryPath: filepath.Join(workDir, "main")}, nil
+			},
+		}
+		orch := NewJudgeOrchestrator("w-test", client, sandbox, DefaultOutputChecker{}, discardLogger())
+		if err := orch.Judge(context.Background(), protocol.OutboxMessage{AttemptID: "100"}); err == nil {
+			t.Fatal("expected error when claimed attempt has zero test cases")
+		}
+		if len(client.finalReports) != 0 {
+			t.Fatalf("must not submit AC for zero test cases, got %+v", client.finalReports)
+		}
+		if len(client.infraReports) != 1 || client.infraReports[0].InfraErrorCode != "NO_TEST_CASES" {
+			t.Fatalf("expected NO_TEST_CASES infra report, got %+v", client.infraReports)
 		}
 	})
 }

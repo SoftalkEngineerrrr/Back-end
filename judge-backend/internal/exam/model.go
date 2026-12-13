@@ -127,30 +127,45 @@ func (f *FlexibleDecimalScore) UnmarshalJSON(data []byte) error {
 }
 
 func parseStrictScoreCents(raw string) (int64, error) {
-	if raw == "" || strings.HasPrefix(raw, "-") {
+	if raw == "" {
 		return 0, fmt.Errorf("invalid score")
 	}
-	parts := strings.SplitN(raw, ".", 2)
-	whole, err := strconv.ParseInt(parts[0], 10, 64)
-	if err != nil || whole < 0 {
+	parts := strings.Split(raw, ".")
+	if len(parts) > 2 {
+		return 0, fmt.Errorf("invalid score format")
+	}
+	wholePart := parts[0]
+	if wholePart == "" || len(wholePart) > 4 || !isAllASCIIDigits(wholePart) {
+		return 0, fmt.Errorf("invalid score whole part")
+	}
+	whole, err := strconv.ParseInt(wholePart, 10, 64)
+	if err != nil {
 		return 0, fmt.Errorf("invalid score whole part")
 	}
 	var frac int64
 	if len(parts) == 2 {
 		f := parts[1]
-		if len(f) == 0 {
-			f = "00"
-		} else if len(f) == 1 {
+		if len(f) == 0 || len(f) > 2 || !isAllASCIIDigits(f) {
+			return 0, fmt.Errorf("score supports at most 2 decimal places")
+		}
+		if len(f) == 1 {
 			f += "0"
-		} else if len(f) > 2 {
-			f = f[:2]
 		}
 		frac, err = strconv.ParseInt(f, 10, 64)
-		if err != nil || frac < 0 {
+		if err != nil {
 			return 0, fmt.Errorf("invalid score frac part")
 		}
 	}
 	return whole*100 + frac, nil
+}
+
+func isAllASCIIDigits(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 func centsToDisplayNumber(cents int64) float64 {

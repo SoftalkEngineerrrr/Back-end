@@ -3,6 +3,7 @@ package mysql
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strconv"
@@ -25,41 +26,53 @@ func NewRepository(db *sqlx.DB) *Repository {
 }
 
 func (r *Repository) ClaimAttempt(ctx context.Context, tx *sqlx.Tx, attemptID uint64, workerID, tokenHash string, dbNow, leaseUntil time.Time) (*judge.ClaimedAttemptContext, error) {
-	// 按固定锁序锁定 submission -> judge_attempt（对应 §4.8.1、S02）
-	const lockQ = `
-		SELECT
-			s.id AS submission_id, s.problem_version_id, s.language, s.source_code,
-			s.version_content_hash, s.environment_digest, s.active_attempt_id,
-			ja.status AS attempt_status,
-			pv.checker_type, pv.time_limit_ms, pv.wall_limit_ms, pv.memory_limit_kb, pv.output_limit_bytes
-		FROM judge_attempt ja
-		JOIN submission s ON s.id = ja.submission_id
-		JOIN problem_version pv ON pv.id = s.problem_version_id
-		WHERE ja.id = ?
-		FOR UPDATE`
-	var row struct {
-		SubmissionID       uint64                 `db:"submission_id"`
-		ProblemVersionID   uint64                 `db:"problem_version_id"`
-		Language           protocol.Language      `db:"language"`
-		SourceCode         string                 `db:"source_code"`
-		VersionContentHash string                 `db:"version_content_hash"`
-		EnvironmentDigest  string                 `db:"environment_digest"`
-		ActiveAttemptID    *uint64                `db:"active_attempt_id"`
-		AttemptStatus      protocol.AttemptStatus `db:"attempt_status"`
-		CheckerType        protocol.CheckerType   `db:"checker_type"`
-		TimeLimitMS        uint32                 `db:"time_limit_ms"`
-		WallLimitMS        uint32                 `db:"wall_limit_ms"`
-		MemoryLimitKB      uint32                 `db:"memory_limit_kb"`
-		OutputLimitBytes   uint32                 `db:"output_limit_bytes"`
-	}
-	if err := tx.GetContext(ctx, &row, lockQ, attemptID); err != nil {
+	// ISSUE-005: 严格按单表锁序先锁 submission 再锁 judge_attempt，不锁只读 problem_version，彻底消除 AB-BA 死锁与热门题串行化
+	var subID uint64
+	if err := tx.GetContext(ctx, &subID, `SELECT submission_id FROM judge_attempt WHERE id = ?`, attemptID); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, protocol.ErrNotFound
 		}
 		return nil, err
 	}
-	if row.ActiveAttemptID == nil || *row.ActiveAttemptID != attemptID || row.AttemptStatus != protocol.AttemptCreated {
+	var srow struct {
+		SubmissionID       uint64            `db:"id"`
+		ProblemVersionID   uint64            `db:"problem_version_id"`
+		Language           protocol.Language `db:"language"`
+		SourceCode         string            `db:"source_code"`
+		VersionContentHash string            `db:"version_content_hash"`
+		EnvironmentDigest  string            `db:"environment_digest"`
+		ActiveAttemptID    *uint64           `db:"active_attempt_id"`
+	}
+	if err := tx.GetContext(ctx, &srow, `
+		SELECT id, problem_version_id, language, source_code, version_content_hash, environment_digest, active_attempt_id
+		FROM submission WHERE id = ? FOR UPDATE`, subID); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, protocol.ErrNotFound
+		}
+		return nil, err
+	}
+	var attemptStatus protocol.AttemptStatus
+	if err := tx.GetContext(ctx, &attemptStatus, `SELECT status FROM judge_attempt WHERE id = ? FOR UPDATE`, attemptID); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, protocol.ErrNotFound
+		}
+		return nil, err
+	}
+	if srow.ActiveAttemptID == nil || *srow.ActiveAttemptID != attemptID || attemptStatus != protocol.AttemptCreated {
 		return nil, protocol.ErrInvalidTransition
+	}
+
+	var pvrow struct {
+		CheckerType      protocol.CheckerType `db:"checker_type"`
+		TimeLimitMS      uint32               `db:"time_limit_ms"`
+		WallLimitMS      uint32               `db:"wall_limit_ms"`
+		MemoryLimitKB    uint32               `db:"memory_limit_kb"`
+		OutputLimitBytes uint32               `db:"output_limit_bytes"`
+	}
+	if err := tx.GetContext(ctx, &pvrow, `
+		SELECT checker_type, time_limit_ms, wall_limit_ms, memory_limit_kb, output_limit_bytes
+		FROM problem_version WHERE id = ?`, srow.ProblemVersionID); err != nil {
+		return nil, err
 	}
 
 	res, err := tx.ExecContext(ctx, `
@@ -78,7 +91,7 @@ func (r *Repository) ClaimAttempt(ctx context.Context, tx *sqlx.Tx, attemptID ui
 		return nil, protocol.ErrConflict
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE submission SET status = 'RUNNING', updated_at = ? WHERE id = ? AND active_attempt_id = ?`,
-		dbNow, row.SubmissionID, attemptID); err != nil {
+		dbNow, srow.SubmissionID, attemptID); err != nil {
 		return nil, err
 	}
 
@@ -93,7 +106,7 @@ func (r *Repository) ClaimAttempt(ctx context.Context, tx *sqlx.Tx, attemptID ui
 		InputBytes    uint32 `db:"input_bytes"`
 		ExpectedBytes uint32 `db:"expected_bytes"`
 	}
-	if err := tx.SelectContext(ctx, &tcs, tcQ, row.ProblemVersionID); err != nil {
+	if err := tx.SelectContext(ctx, &tcs, tcQ, srow.ProblemVersionID); err != nil {
 		return nil, err
 	}
 	metas := make([]protocol.TestCaseMeta, 0, len(tcs))
@@ -111,18 +124,18 @@ func (r *Repository) ClaimAttempt(ctx context.Context, tx *sqlx.Tx, attemptID ui
 
 	return &judge.ClaimedAttemptContext{
 		AttemptID:          attemptID,
-		SubmissionID:       row.SubmissionID,
-		ProblemVersionID:   row.ProblemVersionID,
-		Language:           row.Language,
-		SourceCode:         row.SourceCode,
-		VersionContentHash: row.VersionContentHash,
-		EnvironmentDigest:  row.EnvironmentDigest,
-		CheckerType:        row.CheckerType,
+		SubmissionID:       srow.SubmissionID,
+		ProblemVersionID:   srow.ProblemVersionID,
+		Language:           srow.Language,
+		SourceCode:         srow.SourceCode,
+		VersionContentHash: srow.VersionContentHash,
+		EnvironmentDigest:  srow.EnvironmentDigest,
+		CheckerType:        pvrow.CheckerType,
 		Limits: protocol.ExecutionLimits{
-			TimeLimitMS:      row.TimeLimitMS,
-			WallLimitMS:      row.WallLimitMS,
-			MemoryLimitKB:    row.MemoryLimitKB,
-			OutputLimitBytes: row.OutputLimitBytes,
+			TimeLimitMS:      pvrow.TimeLimitMS,
+			WallLimitMS:      pvrow.WallLimitMS,
+			MemoryLimitKB:    pvrow.MemoryLimitKB,
+			OutputLimitBytes: pvrow.OutputLimitBytes,
 		},
 		TestCases: metas,
 	}, nil
@@ -177,7 +190,8 @@ func (r *Repository) AuthorizeAndGetArtifact(ctx context.Context, attemptID, tes
 	var key string
 	if err := r.db.GetContext(ctx, &key, q, testCaseID, attemptID, tokenHash, dbNow); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			return nil, protocol.ErrStaleLease
+			// ISSUE-010: 无效归属或失效租约统一返回 404，对齐 OpenAPI 契约
+			return nil, protocol.ErrNotFound
 		}
 		return nil, err
 	}
@@ -185,7 +199,7 @@ func (r *Repository) AuthorizeAndGetArtifact(ctx context.Context, attemptID, tes
 }
 
 func (r *Repository) LockForReport(ctx context.Context, tx *sqlx.Tx, attemptID uint64) (*judge.AttemptStatusSnapshot, error) {
-	// 严格按锁序先锁 submission 再锁 judge_attempt（对应 §4.8.1）
+	// ISSUE-005: 严格按单表锁序先锁 submission 再锁 judge_attempt
 	var subID uint64
 	if err := tx.GetContext(ctx, &subID, `SELECT submission_id FROM judge_attempt WHERE id = ?`, attemptID); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -193,73 +207,126 @@ func (r *Repository) LockForReport(ctx context.Context, tx *sqlx.Tx, attemptID u
 		}
 		return nil, err
 	}
-	const q = `
-		SELECT
-			s.id AS submission_id, s.context_type, s.problem_version_id, s.version_content_hash,
-			s.status AS submission_status, s.active_attempt_id,
-			ja.status AS attempt_status, ja.lease_token_hash, ja.lease_until, ja.report_hash
-		FROM submission s
-		JOIN judge_attempt ja ON ja.submission_id = s.id AND ja.id = ?
-		WHERE s.id = ?
-		FOR UPDATE`
-	var row struct {
-		SubmissionID       uint64                    `db:"submission_id"`
+	var srow struct {
+		SubmissionID       uint64                    `db:"id"`
 		ContextType        protocol.ContextType      `db:"context_type"`
 		ProblemVersionID   uint64                    `db:"problem_version_id"`
 		VersionContentHash string                    `db:"version_content_hash"`
-		SubmissionStatus   protocol.SubmissionStatus `db:"submission_status"`
+		SubmissionStatus   protocol.SubmissionStatus `db:"status"`
 		ActiveAttemptID    *uint64                   `db:"active_attempt_id"`
-		AttemptStatus      protocol.AttemptStatus    `db:"attempt_status"`
-		LeaseTokenHash     *string                   `db:"lease_token_hash"`
-		LeaseUntil         *time.Time                `db:"lease_until"`
-		ReportHash         *string                   `db:"report_hash"`
 	}
-	if err := tx.GetContext(ctx, &row, q, attemptID, subID); err != nil {
+	if err := tx.GetContext(ctx, &srow, `
+		SELECT id, context_type, problem_version_id, version_content_hash, status, active_attempt_id
+		FROM submission WHERE id = ? FOR UPDATE`, subID); err != nil {
 		return nil, err
 	}
-	isActive := row.ActiveAttemptID != nil && *row.ActiveAttemptID == attemptID
+	var arow struct {
+		AttemptStatus  protocol.AttemptStatus `db:"status"`
+		LeaseTokenHash *string                `db:"lease_token_hash"`
+		LeaseUntil     *time.Time             `db:"lease_until"`
+		ReportHash     *string                `db:"report_hash"`
+	}
+	if err := tx.GetContext(ctx, &arow, `
+		SELECT status, lease_token_hash, lease_until, report_hash
+		FROM judge_attempt WHERE id = ? AND submission_id = ? FOR UPDATE`, attemptID, subID); err != nil {
+		return nil, err
+	}
+	isActive := srow.ActiveAttemptID != nil && *srow.ActiveAttemptID == attemptID
 	return &judge.AttemptStatusSnapshot{
 		AttemptID:          attemptID,
-		SubmissionID:       row.SubmissionID,
-		ContextType:        row.ContextType,
-		ProblemVersionID:   row.ProblemVersionID,
-		VersionContentHash: row.VersionContentHash,
+		SubmissionID:       srow.SubmissionID,
+		ContextType:        srow.ContextType,
+		ProblemVersionID:   srow.ProblemVersionID,
+		VersionContentHash: srow.VersionContentHash,
 		IsActiveAttempt:    isActive,
-		AttemptStatus:      row.AttemptStatus,
-		SubmissionStatus:   row.SubmissionStatus,
-		LeaseTokenHash:     row.LeaseTokenHash,
-		LeaseUntil:         row.LeaseUntil,
-		ReportHash:         row.ReportHash,
+		AttemptStatus:      arow.AttemptStatus,
+		SubmissionStatus:   srow.SubmissionStatus,
+		LeaseTokenHash:     arow.LeaseTokenHash,
+		LeaseUntil:         arow.LeaseUntil,
+		ReportHash:         arow.ReportHash,
 	}, nil
 }
 
 func (r *Repository) SaveCaseResultsAndFinish(ctx context.Context, tx *sqlx.Tx, snap *judge.AttemptStatusSnapshot, req protocol.ResultReportRequest, dbNow time.Time) error {
+	// ISSUE-010: 服务端独立校验 testCaseId 归属本题版本、verdict 枚举合法、AC 覆盖全测试点、隐藏测试点预览强制置空
+	var tcRows []struct {
+		ID       uint64 `db:"id"`
+		IsSample bool   `db:"is_sample"`
+	}
+	if err := tx.SelectContext(ctx, &tcRows, `SELECT id, is_sample FROM test_case WHERE problem_version_id = ?`, snap.ProblemVersionID); err != nil {
+		return err
+	}
+	validCases := make(map[uint64]bool, len(tcRows))
+	for _, tc := range tcRows {
+		validCases[tc.ID] = tc.IsSample
+	}
+	seenCases := make(map[uint64]struct{}, len(req.CaseResults))
+	allAC := true
 	for _, cr := range req.CaseResults {
+		if !protocol.IsValidCaseVerdict(cr.Verdict) {
+			return fmt.Errorf("%w: invalid case verdict %q", protocol.ErrValidation, cr.Verdict)
+		}
 		tcID, err := strconv.ParseUint(cr.TestCaseID, 10, 64)
 		if err != nil {
 			return protocol.ErrValidation
+		}
+		isSample, exists := validCases[tcID]
+		if !exists {
+			return fmt.Errorf("%w: testCaseId %d does not belong to problem version", protocol.ErrValidation, tcID)
+		}
+		if _, dup := seenCases[tcID]; dup {
+			return fmt.Errorf("%w: duplicate testCaseId %d in report", protocol.ErrValidation, tcID)
+		}
+		seenCases[tcID] = struct{}{}
+		if cr.Verdict != protocol.VerdictAC {
+			allAC = false
+		}
+		var preview *string
+		if isSample && cr.SampleOutputPreview != nil {
+			trimmed := protocol.TruncateUTF8Bytes(*cr.SampleOutputPreview, 4096)
+			preview = &trimmed
 		}
 		if _, err := tx.ExecContext(ctx, `
 			INSERT INTO case_result
 				(judge_attempt_id, test_case_id, verdict, cpu_ms, wall_ms, memory_kb, exit_code, term_signal, output_hash, sample_output_preview)
 			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			snap.AttemptID, tcID, cr.Verdict, cr.CPUMS, cr.WallMS, cr.MemoryKB, cr.ExitCode, cr.TermSignal, cr.OutputHash, cr.SampleOutputPreview); err != nil {
+			snap.AttemptID, tcID, cr.Verdict, cr.CPUMS, cr.WallMS, cr.MemoryKB, cr.ExitCode, cr.TermSignal, cr.OutputHash, preview); err != nil {
 			return err
 		}
 	}
-	if _, err := tx.ExecContext(ctx, `
+	if req.Verdict == protocol.VerdictAC {
+		if len(validCases) == 0 || len(seenCases) != len(validCases) || !allAC {
+			return fmt.Errorf("%w: AC verdict requires all %d test cases to pass", protocol.ErrValidation, len(validCases))
+		}
+	}
+	var compileLog *string
+	if req.CompileLog != nil {
+		trimmed := protocol.TruncateUTF8Bytes(*req.CompileLog, protocol.MaxCompileLogBytes)
+		compileLog = &trimmed
+	}
+	attRes, err := tx.ExecContext(ctx, `
 		UPDATE judge_attempt
 		SET status = 'SUCCEEDED', phase = 'REPORTING', verdict = ?, report_hash = ?, compile_log = ?, finished_at = ?
 		WHERE id = ? AND status = 'LEASED'`,
-		req.Verdict, req.ReportHash, req.CompileLog, dbNow, snap.AttemptID); err != nil {
+		req.Verdict, req.ReportHash, compileLog, dbNow, snap.AttemptID)
+	if err != nil {
 		return err
 	}
-	_, err := tx.ExecContext(ctx, `
+	if n, err := attRes.RowsAffected(); err != nil || n == 0 {
+		return protocol.ErrStaleLease
+	}
+	subRes, err := tx.ExecContext(ctx, `
 		UPDATE submission
 		SET status = 'FINISHED', final_verdict = ?, finished_at = ?, updated_at = ?
 		WHERE id = ? AND active_attempt_id = ?`,
 		req.Verdict, dbNow, dbNow, snap.SubmissionID, snap.AttemptID)
-	return err
+	if err != nil {
+		return err
+	}
+	if n, err := subRes.RowsAffected(); err != nil || n == 0 {
+		return protocol.ErrStaleLease
+	}
+	return nil
 }
 
 func (r *Repository) MarkInfraFailedAndScheduleRetry(ctx context.Context, tx *sqlx.Tx, snap *judge.AttemptStatusSnapshot, code string, dbNow time.Time, maxAutoRetries uint8) (bool, error) {
@@ -371,15 +438,36 @@ func (r *Repository) CreateRetryAttemptAndOutbox(ctx context.Context, tx *sqlx.T
 }
 
 func (r *Repository) RepublishOutboxForAttempt(ctx context.Context, tx *sqlx.Tx, attemptID uint64, dbNow time.Time) error {
+	// ISSUE-005 & ISSUE-016: 按 submission -> judge_attempt 锁序确认活跃态，且已有 PENDING/PUBLISHING 事件时跳过新增防无限膨胀
+	var subID uint64
+	if err := tx.GetContext(ctx, &subID, `SELECT submission_id FROM judge_attempt WHERE id = ?`, attemptID); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		return err
+	}
+	var activeID *uint64
+	if err := tx.GetContext(ctx, &activeID, `SELECT active_attempt_id FROM submission WHERE id = ? FOR UPDATE`, subID); err != nil {
+		return err
+	}
 	var status protocol.AttemptStatus
 	if err := tx.GetContext(ctx, &status, `SELECT status FROM judge_attempt WHERE id = ? FOR UPDATE`, attemptID); err != nil {
 		return err
 	}
-	if status != protocol.AttemptCreated {
+	if activeID == nil || *activeID != attemptID || status != protocol.AttemptCreated {
 		return nil
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE judge_attempt SET last_dispatch_at = ? WHERE id = ?`, dbNow, attemptID); err != nil {
 		return err
+	}
+	var inflight int
+	if err := tx.GetContext(ctx, &inflight, `
+		SELECT COUNT(*) FROM outbox_event
+		WHERE judge_attempt_id = ? AND status IN ('PENDING', 'PUBLISHING')`, attemptID); err != nil {
+		return err
+	}
+	if inflight > 0 {
+		return nil // 已有未投递完成的 Outbox 事件，不重复插入（ISSUE-016）
 	}
 	_, err := tx.ExecContext(ctx, `
 		INSERT INTO outbox_event (judge_attempt_id, event_type, schema_version, status, publish_attempts, next_publish_at, created_at)
@@ -460,68 +548,123 @@ func (r *Repository) ListTasks(ctx context.Context, filter judge.TaskFilter) ([]
 	return out, total, nil
 }
 
-func (r *Repository) RecoverFailedSubmission(ctx context.Context, tx *sqlx.Tx, submissionID uint64, dbNow time.Time) (uint64, uint32, bool, error) {
-	// 锁序：先查上下文（考试锁）与守卫，再锁 submission（对应 §4.8.1）
-	var guardMax int
-	if err := tx.GetContext(ctx, &guardMax, `SELECT max_pending FROM system_guard WHERE id = 1 FOR UPDATE`); err != nil {
-		return 0, 0, false, err
+func (r *Repository) RecoverFailedSubmission(ctx context.Context, tx *sqlx.Tx, submissionID uint64, idempotencyKey, reason string, dbNow time.Time) (uint64, uint32, protocol.SubmissionStatus, bool, error) {
+	// ISSUE-005: 严格按全局单表锁序 system_guard -> exam -> submission 锁定，消除与 PublishGrades 的 AB-BA 死锁
+	var meta struct {
+		ExamID *uint64 `db:"exam_id"`
 	}
-	const q = `
-		SELECT s.id, s.status, s.active_attempt_id, s.context_type, e.state AS exam_state
+	if err := tx.GetContext(ctx, &meta, `
+		SELECT er.exam_id
 		FROM submission s
 		LEFT JOIN exam_record er ON er.id = s.exam_record_id
-		LEFT JOIN exam e ON e.id = er.exam_id
-		WHERE s.id = ?
-		FOR UPDATE`
+		WHERE s.id = ?`, submissionID); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return 0, 0, "", false, protocol.ErrNotFound
+		}
+		return 0, 0, "", false, err
+	}
+
+	var guardMax int
+	if err := tx.GetContext(ctx, &guardMax, `SELECT max_pending FROM system_guard WHERE id = 1 FOR UPDATE`); err != nil {
+		return 0, 0, "", false, err
+	}
+	var examState *protocol.ExamState
+	if meta.ExamID != nil {
+		var st protocol.ExamState
+		if err := tx.GetContext(ctx, &st, `SELECT state FROM exam WHERE id = ? FOR UPDATE`, *meta.ExamID); err != nil {
+			return 0, 0, "", false, err
+		}
+		examState = &st
+	}
+
 	var row struct {
 		ID              uint64                    `db:"id"`
 		Status          protocol.SubmissionStatus `db:"status"`
 		ActiveAttemptID *uint64                   `db:"active_attempt_id"`
 		ContextType     protocol.ContextType      `db:"context_type"`
-		ExamState       *protocol.ExamState       `db:"exam_state"`
 	}
-	if err := tx.GetContext(ctx, &row, q, submissionID); err != nil {
+	if err := tx.GetContext(ctx, &row, `
+		SELECT id, status, active_attempt_id, context_type
+		FROM submission WHERE id = ? FOR UPDATE`, submissionID); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			return 0, 0, false, protocol.ErrNotFound
+			return 0, 0, "", false, protocol.ErrNotFound
 		}
-		return 0, 0, false, err
+		return 0, 0, "", false, err
 	}
+
+	// ISSUE-008: 校验 Idempotency-Key 幂等性与冲突（同键同 submission 同 reason 返回原恢复结果，异目标/异 reason 返回 409 IDEMPOTENCY_CONFLICT）
+	var prevAudit struct {
+		TargetID   uint64 `db:"target_id"`
+		DetailJSON string `db:"detail_json"`
+	}
+	auditErr := tx.GetContext(ctx, &prevAudit, `
+		SELECT target_id, CAST(detail_json AS CHAR) AS detail_json
+		FROM audit_log
+		WHERE action = 'SUBMISSION_RECOVERED' AND target_type = 'submission'
+			AND JSON_UNQUOTE(JSON_EXTRACT(detail_json, '$.idempotencyKey')) = ?
+		ORDER BY id DESC
+		LIMIT 1`, idempotencyKey)
+	if auditErr == nil {
+		var detail struct {
+			Reason       string `json:"reason"`
+			NewAttemptID uint64 `json:"newAttemptId"`
+			AttemptNo    uint32 `json:"attemptNo"`
+		}
+		_ = json.Unmarshal([]byte(prevAudit.DetailJSON), &detail)
+		if prevAudit.TargetID != submissionID || detail.Reason != reason {
+			return 0, 0, "", false, protocol.ErrIdempotencyConflict
+		}
+		return detail.NewAttemptID, detail.AttemptNo, row.Status, true, nil
+	} else if !errors.Is(auditErr, sql.ErrNoRows) {
+		return 0, 0, "", false, auditErr
+	}
+
 	// 已发布成绩（CLOSED）的考试拒绝人工恢复（§6.1）
-	if row.ExamState != nil && *row.ExamState == protocol.ExamClosed {
-		return 0, 0, false, fmt.Errorf("%w: cannot recover submission after exam closed", protocol.ErrConflict)
+	if examState != nil && *examState == protocol.ExamClosed {
+		return 0, 0, "", false, fmt.Errorf("%w: cannot recover submission after exam closed", protocol.ErrConflict)
 	}
+	// ISSUE-008: VALIDATION 上下文失败后版本已退回 DRAFT，禁止人工恢复（须由教师重新校验，§5.3.4）
+	if row.ContextType == protocol.ContextValidation {
+		return 0, 0, "", false, fmt.Errorf("%w: validation submission cannot be manually recovered", protocol.ErrConflict)
+	}
+	// ISSUE-008: 严禁对非 FAILED 状态（如 FINISHED/QUEUED/RUNNING/RETRY_WAIT）伪造 200 QUEUED，统一返 409 CONFLICT
+	if row.Status != protocol.SubmissionFailed {
+		return 0, 0, "", false, fmt.Errorf("%w: only FAILED submission can be recovered (current=%s)", protocol.ErrConflict, row.Status)
+	}
+	// ISSUE-008: 受 system_guard.max_pending 全局容量保护（§5.3.16）
+	var globalPending int
+	if err := tx.GetContext(ctx, &globalPending, `SELECT COUNT(*) FROM submission WHERE status IN ('QUEUED', 'RUNNING', 'RETRY_WAIT')`); err != nil {
+		return 0, 0, "", false, err
+	}
+	if guardMax > 0 && globalPending >= guardMax {
+		return 0, 0, "", false, protocol.ErrCapacityExceeded
+	}
+
 	var maxNo uint32
 	if err := tx.GetContext(ctx, &maxNo, `SELECT COALESCE(MAX(attempt_no), 0) FROM judge_attempt WHERE submission_id = ?`, submissionID); err != nil {
-		return 0, 0, false, err
-	}
-	// 幂等语义：若已被恢复为非 FAILED 状态，返回当前 active_attempt_id，不再创建新尝试（§4.8.3）
-	if row.Status != protocol.SubmissionFailed {
-		if row.ActiveAttemptID != nil {
-			return *row.ActiveAttemptID, maxNo, true, nil
-		}
-		return 0, maxNo, true, nil
+		return 0, 0, "", false, err
 	}
 	nextNo := maxNo + 1
 	res, err := tx.ExecContext(ctx, `
 		INSERT INTO judge_attempt (submission_id, attempt_no, status, created_at, last_dispatch_at)
 		VALUES (?, ?, 'CREATED', ?, ?)`, submissionID, nextNo, dbNow, dbNow)
 	if err != nil {
-		return 0, 0, false, err
+		return 0, 0, "", false, err
 	}
 	attID, err := res.LastInsertId()
 	if err != nil {
-		return 0, 0, false, err
+		return 0, 0, "", false, err
 	}
 	newID := uint64(attID)
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE submission SET status = 'QUEUED', final_verdict = NULL, retry_count = 0, retry_at = NULL, finished_at = NULL, active_attempt_id = ?, updated_at = ?
 		WHERE id = ?`, newID, dbNow, submissionID); err != nil {
-		return 0, 0, false, err
+		return 0, 0, "", false, err
 	}
 	if _, err := tx.ExecContext(ctx, `
 		INSERT INTO outbox_event (judge_attempt_id, event_type, schema_version, status, publish_attempts, next_publish_at, created_at)
 		VALUES (?, 'JUDGE_REQUESTED', 1, 'PENDING', 0, ?, ?)`, newID, dbNow, dbNow); err != nil {
-		return 0, 0, false, err
+		return 0, 0, "", false, err
 	}
-	return newID, nextNo, false, nil
+	return newID, nextNo, protocol.SubmissionQueued, false, nil
 }

@@ -4,8 +4,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -18,6 +21,7 @@ import (
 
 type fakeUserRepo struct {
 	users map[string]*User
+	list  []User
 }
 
 func (f *fakeUserRepo) FindByUsername(_ context.Context, username string) (*User, error) {
@@ -37,18 +41,39 @@ func (f *fakeUserRepo) FindByID(_ context.Context, id uint64) (*User, error) {
 	return nil, protocol.ErrNotFound
 }
 
-func (f *fakeUserRepo) ListUsers(_ context.Context, role *protocol.UserRole, activeOnly bool, _, _ int) ([]User, int64, error) {
-	var out []User
-	for _, u := range f.users {
-		if role != nil && u.Role != *role {
-			continue
+func (f *fakeUserRepo) ListUsers(_ context.Context, role *protocol.UserRole, activeOnly bool, page, size int) ([]User, int64, error) {
+	var all []User
+	if len(f.list) > 0 {
+		for _, u := range f.list {
+			if role != nil && u.Role != *role {
+				continue
+			}
+			if activeOnly && u.Status != protocol.UserStatusActive {
+				continue
+			}
+			all = append(all, u)
 		}
-		if activeOnly && u.Status != protocol.UserStatusActive {
-			continue
+	} else {
+		for _, u := range f.users {
+			if role != nil && u.Role != *role {
+				continue
+			}
+			if activeOnly && u.Status != protocol.UserStatusActive {
+				continue
+			}
+			all = append(all, *u)
 		}
-		out = append(out, *u)
 	}
-	return out, int64(len(out)), nil
+	total := int64(len(all))
+	start := (page - 1) * size
+	if start >= len(all) {
+		return []User{}, total, nil
+	}
+	end := start + size
+	if end > len(all) {
+		end = len(all)
+	}
+	return all[start:end], total, nil
 }
 
 func (f *fakeUserRepo) Create(_ context.Context, _ sqlx.ExecerContext, _ *User) (uint64, error) {
@@ -62,6 +87,7 @@ func (f *fakeUserRepo) UpdateStatus(_ context.Context, _ sqlx.ExecerContext, _ u
 type fakeSessionRepo struct {
 	sessions map[string]*Session
 	users    *fakeUserRepo
+	findErr  error
 }
 
 func (f *fakeSessionRepo) Create(_ context.Context, _ sqlx.ExecerContext, s *Session) (uint64, error) {
@@ -71,6 +97,9 @@ func (f *fakeSessionRepo) Create(_ context.Context, _ sqlx.ExecerContext, s *Ses
 }
 
 func (f *fakeSessionRepo) FindValidByTokenHash(_ context.Context, tokenHash string, dbNow time.Time) (*Session, *User, error) {
+	if f.findErr != nil {
+		return nil, nil, f.findErr
+	}
 	s, ok := f.sessions[tokenHash]
 	if !ok || !s.IsValid(dbNow) {
 		return nil, nil, protocol.ErrNotFound
@@ -112,6 +141,8 @@ func TestAuthHandler_HTTPContract_CSRF_And_Roles(t *testing.T) {
 	uRepo := &fakeUserRepo{
 		users: map[string]*User{
 			"student": {ID: 1, Username: "student", DisplayName: "张同学", PasswordHash: pwHash, Role: protocol.RoleStudent, Status: protocol.UserStatusActive},
+			"teacher": {ID: 2, Username: "teacher", DisplayName: "王老师", PasswordHash: pwHash, Role: protocol.RoleTeacher, Status: protocol.UserStatusActive},
+			"admin":   {ID: 3, Username: "admin", DisplayName: "运维管理员", PasswordHash: pwHash, Role: protocol.RoleAdmin, Status: protocol.UserStatusActive},
 		},
 	}
 	sRepo := &fakeSessionRepo{sessions: make(map[string]*Session), users: uRepo}
@@ -192,5 +223,108 @@ func TestAuthHandler_HTTPContract_CSRF_And_Roles(t *testing.T) {
 	r.ServeHTTP(w, req)
 	if w.Code != http.StatusForbidden {
 		t.Fatalf("student accessing admin status = %d, want 403", w.Code)
+	}
+
+	// 6. 教师访问管理员接口 -> 403 FORBIDDEN，管理员访问 -> 200 OK
+	teacherToken := "test-teacher-session-token"
+	sRepo.sessions[HashSessionToken(teacherToken)] = &Session{
+		ID: 2, TokenHash: HashSessionToken(teacherToken), UserID: 2, ExpiresAt: time.Now().UTC().Add(time.Hour),
+	}
+	w = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodGet, "/api/v1/admin/only", nil)
+	req.AddCookie(&http.Cookie{Name: SessionCookieName, Value: teacherToken})
+	r.ServeHTTP(w, req)
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("teacher accessing admin status = %d, want 403", w.Code)
+	}
+
+	adminToken := "test-admin-session-token"
+	sRepo.sessions[HashSessionToken(adminToken)] = &Session{
+		ID: 3, TokenHash: HashSessionToken(adminToken), UserID: 3, ExpiresAt: time.Now().UTC().Add(time.Hour),
+	}
+	w = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodGet, "/api/v1/admin/only", nil)
+	req.AddCookie(&http.Cookie{Name: SessionCookieName, Value: adminToken})
+	r.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("admin accessing admin status = %d, want 200", w.Code)
+	}
+}
+
+func TestIdentity_Round2Hardening_DBError_SelfDisable_Validation_RateLimit_Students(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	enc := NewBcryptEncoder(4)
+	pwHash, _ := enc.Hash("demo1234")
+
+	uRepo := &fakeUserRepo{
+		users: map[string]*User{
+			"student": {ID: 1, Username: "student", DisplayName: "张同学", PasswordHash: pwHash, Role: protocol.RoleStudent, Status: protocol.UserStatusActive},
+			"admin":   {ID: 3, Username: "admin", DisplayName: "管理员", PasswordHash: pwHash, Role: protocol.RoleAdmin, Status: protocol.UserStatusActive},
+		},
+	}
+	sRepo := &fakeSessionRepo{sessions: make(map[string]*Session), users: uRepo}
+	svc := NewIdentityService(nil, uRepo, sRepo, enc, noopAudit{}, []byte("test-csrf-secret"), time.Hour)
+
+	// 1. ISSUE-017: AuthMiddleware returns 500 on DB error instead of falsely logging user out with 401
+	sRepo.findErr = errors.New("mysql connection reset")
+	h := NewAuthHandler(svc, false)
+	r := gin.New()
+	r.POST("/api/v1/auth/login", h.Login)
+	r.GET("/api/v1/me", h.AuthMiddleware(), h.Me)
+
+	w := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/me", nil)
+	req.AddCookie(&http.Cookie{Name: SessionCookieName, Value: "any-token"})
+	r.ServeHTTP(w, req)
+	if w.Code != http.StatusInternalServerError {
+		t.Fatalf("DB failure in AuthMiddleware status = %d, want 500", w.Code)
+	}
+	sRepo.findErr = nil
+
+	// 2. ISSUE-017: Admin cannot disable own account (409 CONFLICT)
+	adminPrincipal := &AuthPrincipal{UserID: 3, Role: protocol.RoleAdmin}
+	if err := svc.UpdateUserStatus(context.Background(), adminPrincipal, 3, protocol.UserStatusDisabled); !errors.Is(err, protocol.ErrConflict) {
+		t.Fatalf("self-disable err = %v, want ErrConflict", err)
+	}
+
+	// 3. ISSUE-017: CreateUser rejects invalid role and >72 byte password
+	if _, err := svc.CreateUser(context.Background(), adminPrincipal, "newuser", "测试", "valid1234", protocol.UserRole("SUPERUSER")); !errors.Is(err, protocol.ErrValidation) {
+		t.Fatalf("invalid role err = %v, want ErrValidation", err)
+	}
+	if _, err := svc.CreateUser(context.Background(), adminPrincipal, "newuser", "测试", strings.Repeat("a", 73), protocol.RoleStudent); !errors.Is(err, protocol.ErrValidation) {
+		t.Fatalf("oversize password err = %v, want ErrValidation", err)
+	}
+
+	// 4. ISSUE-017: Login rate limiter blocks brute force after 10 failures with 429
+	for i := 0; i < loginRateLimitMaxFailures; i++ {
+		w := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", bytes.NewReader([]byte(`{"username":"student","password":"wrong-password"}`)))
+		req.Header.Set("Content-Type", "application/json")
+		r.ServeHTTP(w, req)
+		if w.Code != http.StatusUnauthorized {
+			t.Fatalf("attempt %d status = %d, want 401", i+1, w.Code)
+		}
+	}
+	w = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", bytes.NewReader([]byte(`{"username":"student","password":"wrong-password"}`)))
+	req.Header.Set("Content-Type", "application/json")
+	r.ServeHTTP(w, req)
+	if w.Code != http.StatusTooManyRequests {
+		t.Fatalf("11th failed login status = %d, want 429", w.Code)
+	}
+
+	// 5. ISSUE-029: ListActiveStudents fetches >100 students without silent truncation
+	for i := 1; i <= 150; i++ {
+		uRepo.list = append(uRepo.list, User{
+			ID: uint64(i), Username: fmt.Sprintf("stu_%03d", i), DisplayName: "学生",
+			Role: protocol.RoleStudent, Status: protocol.UserStatusActive,
+		})
+	}
+	gotStudents, err := svc.ListActiveStudents(context.Background())
+	if err != nil {
+		t.Fatalf("ListActiveStudents: %v", err)
+	}
+	if len(gotStudents) != 150 {
+		t.Fatalf("ListActiveStudents len = %d, want 150 (no 100-cap truncation)", len(gotStudents))
 	}
 }

@@ -103,10 +103,40 @@ func (s *ExamService) CreatePaper(ctx context.Context, teacher *protocol.Princip
 	return p, err
 }
 
-// UpdatePaperItems 整体替换草稿试卷题项，使用乐观锁 revision 校验（对应 §5.3.6-5.3.7、§6.1 PUT /teacher/papers/{id}/items）。
+// UpdatePaperItems 整体替换草稿试卷题项，校验版本归属/可见性、序位唯一性、总分上限 <=10000 及乐观锁 revision（ISSUE-004/006）。
 func (s *ExamService) UpdatePaperItems(ctx context.Context, teacher *protocol.Principal, paperID uint64, expectedRevision uint32, items []PaperItem) error {
 	if len(items) == 0 || len(items) > protocol.MaxPaperItems {
 		return fmt.Errorf("%w: paper items must be 1..%d", protocol.ErrValidation, protocol.MaxPaperItems)
+	}
+	seenOrdinal := make(map[uint16]struct{}, len(items))
+	seenVersion := make(map[uint64]struct{}, len(items))
+	versionIDs := make([]uint64, 0, len(items))
+	var totalCents int64
+	for _, it := range items {
+		if it.Ordinal < 1 || it.Ordinal > protocol.MaxPaperItems {
+			return fmt.Errorf("%w: ordinal must be 1..%d", protocol.ErrValidation, protocol.MaxPaperItems)
+		}
+		if _, dup := seenOrdinal[it.Ordinal]; dup {
+			return fmt.Errorf("%w: duplicate paper item ordinal %d", protocol.ErrValidation, it.Ordinal)
+		}
+		seenOrdinal[it.Ordinal] = struct{}{}
+		if it.ProblemVersionID == 0 {
+			return fmt.Errorf("%w: invalid problemVersionId", protocol.ErrValidation)
+		}
+		if _, dup := seenVersion[it.ProblemVersionID]; dup {
+			return fmt.Errorf("%w: duplicate problemVersionId %d", protocol.ErrValidation, it.ProblemVersionID)
+		}
+		seenVersion[it.ProblemVersionID] = struct{}{}
+		versionIDs = append(versionIDs, it.ProblemVersionID)
+
+		cents, err := parseStrictScoreCents(it.FullScore)
+		if err != nil || cents <= 0 || cents > 100000 {
+			return fmt.Errorf("%w: item fullScore must be in (0, 1000] with at most 2 decimals", protocol.ErrValidation)
+		}
+		totalCents += cents
+	}
+	if totalCents > protocol.MaxPaperTotalScoreCents {
+		return fmt.Errorf("%w: paper total score cannot exceed 10000.00", protocol.ErrValidation)
 	}
 	return mysql.WithTx(ctx, s.db, func(tx *sqlx.Tx) error {
 		p, err := s.repo.LockPaperByID(ctx, tx, paperID)
@@ -121,6 +151,10 @@ func (s *ExamService) UpdatePaperItems(ctx context.Context, teacher *protocol.Pr
 		}
 		if p.Status != protocol.PaperDraft {
 			return fmt.Errorf("%w: sealed paper cannot be modified", protocol.ErrConflict)
+		}
+		// ISSUE-004: 校验全部 problemVersionId 存在、题目 ACTIVE 且对当前教师合法可见（防跨教师私有题 IDOR）
+		if err := s.repo.VerifyProblemVersionsAccessible(ctx, tx, teacher.UserID, teacher.Role == protocol.RoleAdmin, versionIDs); err != nil {
+			return err
 		}
 		return s.repo.ReplacePaperItems(ctx, tx, paperID, expectedRevision, items)
 	})

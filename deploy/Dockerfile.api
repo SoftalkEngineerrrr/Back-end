@@ -3,17 +3,18 @@ WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
 COPY . .
-RUN CGO_ENABLED=0 GOOS=linux go build -o /out/api ./cmd/api \
-    && CGO_ENABLED=0 GOOS=linux go build -o /out/seed ./cmd/seed
+# 生产镜像仅构建 api 服务，严禁打包包含默认演示口令的 seed 工具（ISSUE-018）
+RUN CGO_ENABLED=0 GOOS=linux go build -o /out/api ./cmd/api
 
 FROM debian:bookworm-slim
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates tzdata \
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates tzdata curl \
     && rm -rf /var/lib/apt/lists/*
 RUN useradd -m -u 10001 ojapi
 WORKDIR /app
 COPY --from=builder /out/api /app/api
-COPY --from=builder /out/seed /app/seed
-RUN mkdir -p /var/lib/oj/artifacts && chown -R ojapi:ojapi /var/lib/oj/artifacts
+RUN mkdir -p /var/lib/oj/artifacts && chown -R ojapi:ojapi /app /var/lib/oj/artifacts
 USER ojapi
 EXPOSE 8080 8081
+HEALTHCHECK --interval=5s --timeout=3s --start-period=10s --retries=12 \
+    CMD ["curl", "-fsS", "http://127.0.0.1:8080/api/v1/health"]
 ENTRYPOINT ["/app/api"]

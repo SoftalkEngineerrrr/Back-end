@@ -189,3 +189,73 @@ func IsSupportedLanguage(lang Language) bool {
 func AllLanguages() []Language {
 	return []Language{LangCPP17, LangC11, LangPY3, LangJAVA17}
 }
+
+// IsValidUserRole 判断用户角色枚举是否合法。
+func IsValidUserRole(role UserRole) bool {
+	switch role {
+	case RoleStudent, RoleTeacher, RoleAdmin:
+		return true
+	default:
+		return false
+	}
+}
+
+// IsValidDifficulty 判断题目难度枚举是否合法。
+func IsValidDifficulty(d Difficulty) bool {
+	switch d {
+	case DifficultyEasy, DifficultyMedium, DifficultyHard:
+		return true
+	default:
+		return false
+	}
+}
+
+// IsValidCheckerType 判断比对器类型枚举是否合法。
+func IsValidCheckerType(c CheckerType) bool {
+	switch c {
+	case CheckerExact, CheckerTokens:
+		return true
+	default:
+		return false
+	}
+}
+
+// IsValidVisibility 判断题目可见性枚举是否合法。
+func IsValidVisibility(v ProblemVisibility) bool {
+	switch v {
+	case VisibilityPublic, VisibilityPrivate:
+		return true
+	default:
+		return false
+	}
+}
+
+// IsValidJudgePhase 判断评测阶段枚举是否合法。
+func IsValidJudgePhase(p JudgePhase) bool {
+	switch p {
+	case PhasePreparing, PhaseCompiling, PhaseRunning, PhaseReporting:
+		return true
+	default:
+		return false
+	}
+}
+
+// IsValidReportVerdict 判断 Worker 正常结果回报允许的判定枚举（禁止 SYSTEM_ERROR 走 /result，ISSUE-010）。
+func IsValidReportVerdict(v Verdict) bool {
+	switch v {
+	case VerdictAC, VerdictWA, VerdictCE, VerdictTLE, VerdictMLE, VerdictRE, VerdictOLE:
+		return true
+	default:
+		return false
+	}
+}
+
+// IsValidCaseVerdict 判断单测试点结果允许的判定枚举（对应 case_result.chk_case_result_verdict）。
+func IsValidCaseVerdict(v Verdict) bool {
+	switch v {
+	case VerdictAC, VerdictWA, VerdictTLE, VerdictMLE, VerdictRE, VerdictOLE:
+		return true
+	default:
+		return false
+	}
+}

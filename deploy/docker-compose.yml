@@ -1,28 +1,38 @@
+# 生产加固编排配置（ISSUE-001 / ISSUE-018）
+# 1. 所有敏感凭据均强制通过环境变量注入（无弱默认值）；
+# 2. MySQL / RabbitMQ / API 均不直曝宿主机端口，仅通过 nginx 反向代理统一对外暴露；
+# 3. 网络三域隔离：edge（nginx <-> api）、backend_net（内部，api <-> mysql/rabbitmq）、judge_net（内部，worker <-> api/rabbitmq，worker 无法访问 mysql 与公网）。
+
 services:
   mysql:
     image: mysql:8.4
     restart: unless-stopped
     environment:
-      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-root}
-      MYSQL_DATABASE: ${MYSQL_DATABASE:-oj_platform}
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?MYSQL_ROOT_PASSWORD is required}
+      MYSQL_DATABASE: ${MYSQL_DATABASE:?MYSQL_DATABASE is required}
+      MYSQL_USER: ${MYSQL_USER:?MYSQL_USER is required}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:?MYSQL_PASSWORD is required}
       TZ: UTC
-    ports:
-      - "${MYSQL_PORT:-3306}:3306"
     volumes:
       - mysql_data:/var/lib/mysql
       - ../judge-backend/migrations/00001_init_p0_schema.sql:/docker-entrypoint-initdb.d/00001_init_p0_schema.sql:ro
+    networks:
+      - backend_net
     healthcheck:
-      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-uroot", "-p${MYSQL_ROOT_PASSWORD:-root}", "--silent"]
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -u$$MYSQL_USER -p$$MYSQL_PASSWORD --silent"]
       interval: 5s
       timeout: 5s
       retries: 20
 
   rabbitmq:
-    image: rabbitmq:3.13-management
+    image: rabbitmq:3.13-alpine
     restart: unless-stopped
-    ports:
-      - "${RABBITMQ_PORT:-5672}:5672"
-      - "${RABBITMQ_UI_PORT:-15672}:15672"
+    environment:
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER:?RABBITMQ_USER is required}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD:?RABBITMQ_PASSWORD is required}
+    networks:
+      - backend_net
+      - judge_net
     healthcheck:
       test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
       interval: 5s
@@ -40,20 +50,33 @@ services:
       rabbitmq:
         condition: service_healthy
     environment:
+      APP_ENV: "${APP_ENV:-prod}"
       API_PUBLIC_ADDR: ":8080"
       API_INTERNAL_ADDR: ":8081"
-      MYSQL_DSN: "root:${MYSQL_ROOT_PASSWORD:-root}@tcp(mysql:3306)/${MYSQL_DATABASE:-oj_platform}?parseTime=true&loc=UTC&charset=utf8mb4"
-      RABBITMQ_URL: "amqp://guest:guest@rabbitmq:5672/"
-      RABBITMQ_QUEUE: "judge.submissions"
+      MYSQL_DSN: "${MYSQL_USER:?MYSQL_USER is required}:${MYSQL_PASSWORD:?MYSQL_PASSWORD is required}@tcp(mysql:3306)/${MYSQL_DATABASE:?MYSQL_DATABASE is required}?parseTime=true&loc=UTC&charset=utf8mb4&transaction_isolation=%27READ-COMMITTED%27"
+      RABBITMQ_URL: "amqp://${RABBITMQ_USER:?RABBITMQ_USER is required}:${RABBITMQ_PASSWORD:?RABBITMQ_PASSWORD is required}@rabbitmq:5672/"
+      RABBITMQ_QUEUE: "${RABBITMQ_QUEUE:-judge.submissions}"
       ARTIFACT_DIR: "/var/lib/oj/artifacts"
-      CSRF_SECRET: "${CSRF_SECRET:-dev-csrf-secret-change-in-prod}"
-      WORKER_SERVICE_TOKEN: "${WORKER_SERVICE_TOKEN:-dev-worker-token-change-in-prod}"
+      CSRF_SECRET: "${CSRF_SECRET:?CSRF_SECRET is required}"
+      WORKER_SERVICE_TOKEN: "${WORKER_SERVICE_TOKEN:?WORKER_SERVICE_TOKEN is required}"
       TRUSTED_ENV_DIGEST: "${TRUSTED_ENV_DIGEST:-gcc-12.2-cpp17-c11-py3-java17}"
-      COOKIE_SECURE: "${COOKIE_SECURE:-false}"
-    ports:
-      - "${API_PORT:-8080}:8080"
+      COOKIE_SECURE: "${COOKIE_SECURE:-true}"
     volumes:
       - artifact_data:/var/lib/oj/artifacts
+    networks:
+      - edge
+      - backend_net
+      - judge_net
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/api/v1/health"]
+      interval: 5s
+      timeout: 3s
+      start_period: 10s
+      retries: 12
 
   worker:
     build:
@@ -64,15 +87,74 @@ services:
       rabbitmq:
         condition: service_healthy
       api:
-        condition: service_started
+        condition: service_healthy
     environment:
-      WORKER_ID: "worker-docker-1"
+      APP_ENV: "${APP_ENV:-prod}"
+      WORKER_ID: "${WORKER_ID:-worker-docker-1}"
       INTERNAL_API_BASE_URL: "http://api:8081"
-      WORKER_SERVICE_TOKEN: "${WORKER_SERVICE_TOKEN:-dev-worker-token-change-in-prod}"
-      RABBITMQ_URL: "amqp://guest:guest@rabbitmq:5672/"
-      RABBITMQ_QUEUE: "judge.submissions"
+      WORKER_SERVICE_TOKEN: "${WORKER_SERVICE_TOKEN:?WORKER_SERVICE_TOKEN is required}"
+      RABBITMQ_URL: "amqp://${RABBITMQ_USER:?RABBITMQ_USER is required}:${RABBITMQ_PASSWORD:?RABBITMQ_PASSWORD is required}@rabbitmq:5672/"
+      RABBITMQ_QUEUE: "${RABBITMQ_QUEUE:-judge.submissions}"
       WORKER_SLOTS: "${WORKER_SLOTS:-2}"
-      SANDBOX_MODE: "${SANDBOX_MODE:-process}"
+      SANDBOX_MODE: "${SANDBOX_MODE:-isolate}"
+      ISOLATE_BOX_ID_BASE: "${ISOLATE_BOX_ID_BASE:-0}"
+    networks:
+      - judge_net
+    read_only: true
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,size=512m
+      - /var/local/lib/isolate:rw,size=1g
+      - /run/isolate:rw,size=64m
+    cgroup: host
+    cap_drop:
+      - ALL
+    # isolate --cg 创建命名空间/cgroup 与降权至沙箱 UID 60000+ 所需的最小内核能力集合
+    cap_add:
+      - SYS_ADMIN
+      - SETUID
+      - SETGID
+      - SYS_CHROOT
+      - DAC_OVERRIDE
+      - CHOWN
+      - FOWNER
+
+  nginx:
+    image: nginx:1.27-alpine
+    restart: unless-stopped
+    depends_on:
+      api:
+        condition: service_healthy
+    ports:
+      - "${NGINX_HTTP_PORT:-80}:80"
+    volumes:
+      - ./nginx.conf:/etc/nginx/conf.d/default.conf:ro
+      - ${FRONTEND_DIST_DIR:-../../Front-end/judge-front/dist}:/usr/share/nginx/html:ro
+    networks:
+      - edge
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_BIND_SERVICE
+      - CHOWN
+      - SETUID
+      - SETGID
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1/api/v1/health >/dev/null 2>&1 || exit 1"]
+      interval: 10s
+      timeout: 3s
+      retries: 6
+
+networks:
+  edge:
+    driver: bridge
+  backend_net:
+    driver: bridge
+    internal: true
+  judge_net:
+    driver: bridge
+    internal: true
 
 volumes:
   mysql_data:

@@ -73,8 +73,3 @@ func HashLeaseToken(rawToken string) string {
 	sum := sha256.Sum256([]byte(rawToken))
 	return hex.EncodeToString(sum[:])
 }
-
-// ValidationCompletionHook 在 VALIDATION 上下文提交进入终态时回调题库版本状态机（对应 §5.3.4、A03）。
-type ValidationCompletionHook interface {
-	OnValidationFinished(ctx interface{}, tx interface{}, versionID uint64, expectedContentHash string, verdict protocol.Verdict, dbNow time.Time) error
-}

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"strconv"
 	"strings"
 	"time"
@@ -156,14 +157,16 @@ func (s *ProblemService) readSampleText(ctx context.Context, key string) string 
 	}
 	rc, err := s.artifacts.Open(ctx, key)
 	if err != nil {
+		slog.Warn("open sample artifact failed", "objectKey", key, "requestId", logging.RequestIDFromContext(ctx), "error", err)
 		return ""
 	}
 	defer rc.Close()
-	b, err := io.ReadAll(io.LimitReader(rc, 64*1024))
+	b, err := io.ReadAll(io.LimitReader(rc, 64*1024+4))
 	if err != nil {
+		slog.Warn("read sample artifact failed", "objectKey", key, "requestId", logging.RequestIDFromContext(ctx), "error", err)
 		return ""
 	}
-	return string(b)
+	return protocol.TruncateUTF8Bytes(string(b), 64*1024)
 }
 
 func canManageProblem(actor *protocol.Principal, p *Problem) bool {
@@ -252,11 +255,24 @@ func (s *ProblemService) CreateProblem(ctx context.Context, teacher *protocol.Pr
 
 // CreateProblemWithVisibility 创建题目并允许设置初始可见性（未发布 current_version_id 前仍不出现在公开题库）。
 func (s *ProblemService) CreateProblemWithVisibility(ctx context.Context, teacher *protocol.Principal, title, statementMD string, difficulty protocol.Difficulty, visibility protocol.ProblemVisibility) (*Problem, *ProblemVersion, error) {
-	if visibility != protocol.VisibilityPublic && visibility != protocol.VisibilityPrivate {
+	trimmedTitle := strings.TrimSpace(title)
+	if trimmedTitle == "" || len(trimmedTitle) > 200 {
+		return nil, nil, fmt.Errorf("%w: title must be 1..200 bytes", protocol.ErrValidation)
+	}
+	if strings.TrimSpace(statementMD) == "" || len(statementMD) > 256*1024 {
+		return nil, nil, fmt.Errorf("%w: statement_md must be 1..262144 bytes", protocol.ErrValidation)
+	}
+	if !protocol.IsValidDifficulty(difficulty) {
+		return nil, nil, fmt.Errorf("%w: invalid difficulty", protocol.ErrValidation)
+	}
+	if visibility == "" {
 		visibility = protocol.VisibilityPrivate
 	}
+	if !protocol.IsValidVisibility(visibility) {
+		return nil, nil, fmt.Errorf("%w: invalid visibility", protocol.ErrValidation)
+	}
 	p := &Problem{
-		Title:      title,
+		Title:      trimmedTitle,
 		OwnerID:    teacher.UserID,
 		Visibility: visibility,
 		Status:     protocol.ProblemActive,
@@ -343,6 +359,21 @@ type UpdateDraftInput struct {
 
 // UpdateDraftVersion 使用乐观锁 revision 更新 DRAFT 版本，拒绝编辑 VALIDATING 或 READY 版本（对应 UC-02、BR-04）。
 func (s *ProblemService) UpdateDraftVersion(ctx context.Context, teacher *protocol.Principal, versionID uint64, in UpdateDraftInput) error {
+	if strings.TrimSpace(in.StatementMD) == "" || len(in.StatementMD) > 256*1024 {
+		return fmt.Errorf("%w: statement_md must be 1..262144 bytes", protocol.ErrValidation)
+	}
+	if !protocol.IsValidDifficulty(in.Difficulty) {
+		return fmt.Errorf("%w: invalid difficulty", protocol.ErrValidation)
+	}
+	if !protocol.IsValidCheckerType(in.CheckerType) {
+		return fmt.Errorf("%w: invalid checkerType", protocol.ErrValidation)
+	}
+	if in.TimeLimitMS < 100 || in.TimeLimitMS > 3000 || in.WallLimitMS < in.TimeLimitMS || in.WallLimitMS > 5000 {
+		return fmt.Errorf("%w: invalid time/wall limits", protocol.ErrValidation)
+	}
+	if in.MemoryLimitKB < 65536 || in.MemoryLimitKB > 262144 || in.OutputLimitBytes < 1024 || in.OutputLimitBytes > 1048576 {
+		return fmt.Errorf("%w: invalid memory/output limits", protocol.ErrValidation)
+	}
 	return mysql.WithTx(ctx, s.db, func(tx *sqlx.Tx) error {
 		v, p, err := s.repo.LockVersionByID(ctx, tx, versionID)
 		if err != nil {
@@ -368,7 +399,24 @@ func (s *ProblemService) UpdateDraftVersion(ctx context.Context, teacher *protoc
 	})
 }
 
-// UploadTestCase 上传单个测试点的输入与期望输出文件，先写临时区再按哈希入只读对象区（对应 §5.3.5、§6.1）。
+func (s *ProblemService) precheckDraftEditable(ctx context.Context, teacher *protocol.Principal, versionID uint64) error {
+	v, p, err := s.repo.FindVersionByID(ctx, versionID)
+	if err != nil {
+		if errors.Is(err, protocol.ErrNotFound) {
+			return protocol.ErrNotFound
+		}
+		return fmt.Errorf("find version: %w", err)
+	}
+	if !canManageProblem(teacher, p) {
+		return protocol.ErrNotFound
+	}
+	if v.Status != protocol.VersionDraft {
+		return fmt.Errorf("%w: cannot modify test cases of non-DRAFT version", protocol.ErrConflict)
+	}
+	return nil
+}
+
+// UploadTestCase 上传单个测试点的输入与期望输出文件，先执行权限与 DRAFT 预检再写临时区，并在事务内提交（对应 §5.3.5、§6.1、ISSUE-012）。
 func (s *ProblemService) UploadTestCase(
 	ctx context.Context,
 	teacher *protocol.Principal,
@@ -380,29 +428,34 @@ func (s *ProblemService) UploadTestCase(
 	if ordinal < 1 || ordinal > 10 {
 		return nil, fmt.Errorf("%w: ordinal must be 1..10", protocol.ErrValidation)
 	}
+	if err := s.precheckDraftEditable(ctx, teacher, versionID); err != nil {
+		return nil, err
+	}
 	inTmp, inBytes, inHash, err := s.artifacts.PutTemp(ctx, inputReader, maxTestCaseBytes)
 	if err != nil {
 		return nil, fmt.Errorf("%w: invalid input file: %v", protocol.ErrValidation, err)
 	}
+	inCommitted := false
+	defer func() {
+		if !inCommitted {
+			_ = s.artifacts.DeleteTemp(ctx, inTmp)
+		}
+	}()
 	expTmp, expBytes, expHash, err := s.artifacts.PutTemp(ctx, expectedReader, maxTestCaseBytes)
 	if err != nil {
 		return nil, fmt.Errorf("%w: invalid expected file: %v", protocol.ErrValidation, err)
 	}
-	inKey, err := s.artifacts.CommitFromTemp(ctx, inTmp, inHash)
-	if err != nil {
-		return nil, err
-	}
-	expKey, err := s.artifacts.CommitFromTemp(ctx, expTmp, expHash)
-	if err != nil {
-		return nil, err
-	}
+	expCommitted := false
+	defer func() {
+		if !expCommitted {
+			_ = s.artifacts.DeleteTemp(ctx, expTmp)
+		}
+	}()
 
 	tc := &TestCase{
 		ProblemVersionID: versionID,
 		Ordinal:          ordinal,
 		IsSample:         isSample,
-		InputKey:         inKey,
-		ExpectedKey:      expKey,
 		InputHash:        inHash,
 		ExpectedHash:     expHash,
 		InputBytes:       uint32(inBytes),
@@ -423,6 +476,18 @@ func (s *ProblemService) UploadTestCase(
 		if v.Status != protocol.VersionDraft {
 			return fmt.Errorf("%w: cannot modify test cases of non-DRAFT version", protocol.ErrConflict)
 		}
+		inKey, err := s.artifacts.CommitFromTemp(ctx, inTmp, inHash)
+		if err != nil {
+			return err
+		}
+		inCommitted = true
+		expKey, err := s.artifacts.CommitFromTemp(ctx, expTmp, expHash)
+		if err != nil {
+			return err
+		}
+		expCommitted = true
+		tc.InputKey = inKey
+		tc.ExpectedKey = expKey
 		id, err := s.repo.UpsertTestCase(ctx, tx, tc)
 		if err != nil {
 			return err
@@ -436,7 +501,7 @@ func (s *ProblemService) UploadTestCase(
 	return tc, nil
 }
 
-// UploadTestCaseSide 支持前端按 input / expected 单侧增量上传测试点内容（对应 §6.1 单文件上传）。
+// UploadTestCaseSide 支持前端按 input / expected 单侧增量上传测试点内容（先做权限/DRAFT 预检再落盘，ISSUE-012）。
 func (s *ProblemService) UploadTestCaseSide(
 	ctx context.Context,
 	teacher *protocol.Principal,
@@ -452,22 +517,19 @@ func (s *ProblemService) UploadTestCaseSide(
 	if kind != protocol.ArtifactInput && kind != protocol.ArtifactExpected {
 		return nil, fmt.Errorf("%w: kind must be input or expected", protocol.ErrValidation)
 	}
+	if err := s.precheckDraftEditable(ctx, teacher, versionID); err != nil {
+		return nil, err
+	}
 	tmpPath, nBytes, sumHash, err := s.artifacts.PutTemp(ctx, strings.NewReader(content), maxTestCaseBytes)
 	if err != nil {
 		return nil, fmt.Errorf("%w: invalid case payload: %v", protocol.ErrValidation, err)
 	}
-	objKey, err := s.artifacts.CommitFromTemp(ctx, tmpPath, sumHash)
-	if err != nil {
-		return nil, err
-	}
-	emptyTmp, _, emptyHash, err := s.artifacts.PutTemp(ctx, strings.NewReader(""), maxTestCaseBytes)
-	if err != nil {
-		return nil, err
-	}
-	emptyKey, err := s.artifacts.CommitFromTemp(ctx, emptyTmp, emptyHash)
-	if err != nil {
-		return nil, err
-	}
+	committed := false
+	defer func() {
+		if !committed {
+			_ = s.artifacts.DeleteTemp(ctx, tmpPath)
+		}
+	}()
 
 	var saved *TestCase
 	err = mysql.WithTx(ctx, s.db, func(tx *sqlx.Tx) error {
@@ -484,10 +546,24 @@ func (s *ProblemService) UploadTestCaseSide(
 		if v.Status != protocol.VersionDraft {
 			return fmt.Errorf("%w: cannot modify test cases of non-DRAFT version", protocol.ErrConflict)
 		}
+		objKey, err := s.artifacts.CommitFromTemp(ctx, tmpPath, sumHash)
+		if err != nil {
+			return err
+		}
+		committed = true
 		tc, findErr := s.repo.FindTestCaseByOrdinal(ctx, tx, versionID, ordinal)
 		if findErr != nil {
 			if !errors.Is(findErr, protocol.ErrNotFound) {
 				return findErr
+			}
+			emptyTmp, _, emptyHash, err := s.artifacts.PutTemp(ctx, strings.NewReader(""), maxTestCaseBytes)
+			if err != nil {
+				return err
+			}
+			emptyKey, err := s.artifacts.CommitFromTemp(ctx, emptyTmp, emptyHash)
+			if err != nil {
+				_ = s.artifacts.DeleteTemp(ctx, emptyTmp)
+				return err
 			}
 			tc = &TestCase{
 				ProblemVersionID: versionID,
@@ -524,6 +600,9 @@ func (s *ProblemService) UploadTestCaseSide(
 
 // PublishProblem 将本题目某个 READY 版本设为当前公开入口或保留私有（对应 UC-02、§6.1 POST /teacher/problems/{id}/publish）。
 func (s *ProblemService) PublishProblem(ctx context.Context, teacher *protocol.Principal, problemID, versionID uint64, visibility protocol.ProblemVisibility) error {
+	if !protocol.IsValidVisibility(visibility) {
+		return fmt.Errorf("%w: invalid visibility", protocol.ErrValidation)
+	}
 	return mysql.WithTx(ctx, s.db, func(tx *sqlx.Tx) error {
 		p, err := s.repo.LockProblemByID(ctx, tx, problemID)
 		if err != nil {
@@ -578,7 +657,7 @@ func NewReferenceValidationService(db *sqlx.DB, repo ProblemRepository, enqueuer
 	}
 }
 
-// ValidateVersion 锁定草稿、计算 content_hash、置为 VALIDATING 并入队 VALIDATION 提交（对应 UC-02、§5.3.4）。
+// ValidateVersion 严格按全局锁序 system_guard -> app_user -> problem -> problem_version 锁定并入队 VALIDATION 提交（对应 UC-02、§5.3.4、ISSUE-005）。
 func (s *ReferenceValidationService) ValidateVersion(ctx context.Context, teacher *protocol.Principal, versionID uint64, language protocol.Language, sourceCode string) (uint64, error) {
 	if language == "" {
 		language = protocol.LangCPP17
@@ -586,8 +665,15 @@ func (s *ReferenceValidationService) ValidateVersion(ctx context.Context, teache
 	if !protocol.IsSupportedLanguage(language) {
 		return 0, fmt.Errorf("%w: unsupported language", protocol.ErrValidation)
 	}
+	if len(sourceCode) == 0 || len(sourceCode) > protocol.MaxSourceCodeBytes || strings.TrimSpace(sourceCode) == "" {
+		return 0, fmt.Errorf("%w: reference sourceCode must be 1..%d bytes", protocol.ErrValidation, protocol.MaxSourceCodeBytes)
+	}
 	var submissionID uint64
 	err := mysql.WithTx(ctx, s.db, func(tx *sqlx.Tx) error {
+		// 严格遵循全局锁序：先锁 system_guard -> app_user，再锁 problem -> problem_version（消除与 Submit 的 AB-BA 死锁，ISSUE-005）
+		if err := s.enqueuer.LockQuotaForValidation(ctx, tx, teacher.UserID); err != nil {
+			return err
+		}
 		v, p, err := s.repo.LockVersionByID(ctx, tx, versionID)
 		if err != nil {
 			if errors.Is(err, protocol.ErrNotFound) {
@@ -615,8 +701,8 @@ func (s *ReferenceValidationService) ValidateVersion(ctx context.Context, teache
 	return submissionID, err
 }
 
-// OnValidationFinished 在 VALIDATION 提交进入终态时回调：AC 且摘要一致则置 READY，否则退回 DRAFT（对应 §5.3.4）。
-func (s *ReferenceValidationService) OnValidationFinished(ctx context.Context, tx *sqlx.Tx, versionID uint64, expectedContentHash string, verdict protocol.Verdict, dbNow time.Time) error {
+// OnValidationFinished 在 VALIDATION 提交进入终态时回调：严格核对 validation_submission_id 与 content_hash，旧回调幂等忽略（对应 §5.3.4、ISSUE-009）。
+func (s *ReferenceValidationService) OnValidationFinished(ctx context.Context, tx *sqlx.Tx, versionID, submissionID uint64, expectedContentHash string, verdict protocol.Verdict, dbNow time.Time) error {
 	v, _, err := s.repo.LockVersionByID(ctx, tx, versionID)
 	if err != nil {
 		return err
@@ -624,15 +710,15 @@ func (s *ReferenceValidationService) OnValidationFinished(ctx context.Context, t
 	if v.Status != protocol.VersionValidating {
 		return nil // 旧校验回报不得改变非 VALIDATING 版本状态（§5.3.4）
 	}
+	if v.ValidationSubmissionID == nil || *v.ValidationSubmissionID != submissionID {
+		return nil // 非当前关联校验提交，幂等忽略（ISSUE-009）
+	}
+	if v.ContentHash == nil || *v.ContentHash != expectedContentHash {
+		return nil // 内容摘要不匹配，属过期回调，不得误将新校验退回 DRAFT（ISSUE-009）
+	}
 	if verdict == protocol.VerdictAC {
-		ok, err := s.repo.MarkVersionReady(ctx, tx, versionID, expectedContentHash, dbNow)
-		if err != nil {
-			return err
-		}
-		if !ok {
-			return s.repo.RevertVersionToDraft(ctx, tx, versionID)
-		}
-		return nil
+		_, err := s.repo.MarkVersionReady(ctx, tx, versionID, expectedContentHash, dbNow)
+		return err
 	}
 	return s.repo.RevertVersionToDraft(ctx, tx, versionID)
 }

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
@@ -38,6 +39,9 @@ func RunAPI(ctx context.Context, cfg APIConfig, logger *slog.Logger) error {
 
 // RunAPIWithPublisher 允许传入自定义 Publisher（例如单机 EMBED_WORKER=true 的内存队列或测试桩）。
 func RunAPIWithPublisher(ctx context.Context, cfg APIConfig, customPub rabbitmq.Publisher, logger *slog.Logger) error {
+	if err := cfg.Validate(); err != nil {
+		return err
+	}
 	db, err := mysql.NewDB(ctx, mysql.Config{
 		DSN:             cfg.MySQLDSN,
 		MaxOpenConns:    32,
@@ -103,20 +107,37 @@ func RunAPIWithPublisher(ctx context.Context, cfg APIConfig, customPub rabbitmq.
 	adminJudgeHandler := judge.NewAdminJudgeHandler(recoverySvc)
 
 	// 3. 配置公开路由（/api/v1）与受限内网路由（/internal/v1）
-	publicRouter := newBaseRouter(logger)
+	publicRouter := newBaseRouter(logger, cfg.TrustedProxies)
+	publicRouter.Use(maxBodyBytesMiddleware(4 << 20)) // 公开接口请求体上限 4 MiB（ISSUE-018）
 	registerPublicRoutes(publicRouter, authHandler, adminUserHandler, probHandler, examHandler, subHandler, queryHandler, adminJudgeHandler)
 
-	internalRouter := newBaseRouter(logger)
+	internalRouter := newBaseRouter(logger, cfg.TrustedProxies)
 	registerInternalRoutes(internalRouter, internalJudgeHandler)
 
-	publicSrv := &http.Server{Addr: cfg.PublicAddr, Handler: publicRouter, ReadHeaderTimeout: 10 * time.Second}
-	internalSrv := &http.Server{Addr: cfg.InternalAddr, Handler: internalRouter, ReadHeaderTimeout: 10 * time.Second}
+	publicSrv := &http.Server{
+		Addr:              cfg.PublicAddr,
+		Handler:           publicRouter,
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    1 << 20,
+	}
+	internalSrv := &http.Server{
+		Addr:              cfg.InternalAddr,
+		Handler:           internalRouter,
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    1 << 20,
+	}
 
-	// 4. 启动后台受监督循环（Outbox + Recovery）与 HTTP 服务
+	// 4. 启动后台受监督循环（Outbox + Recovery + 孤立临时制品清理）与 HTTP 服务
 	bgCtx, bgCancel := context.WithCancel(ctx)
 	var wg sync.WaitGroup
 
-	wg.Add(2)
+	wg.Add(3)
 	go func() {
 		defer wg.Done()
 		outboxPub.Run(bgCtx)
@@ -124,6 +145,10 @@ func RunAPIWithPublisher(ctx context.Context, cfg APIConfig, customPub rabbitmq.
 	go func() {
 		defer wg.Done()
 		recoverySvc.Run(bgCtx)
+	}()
+	go func() {
+		defer wg.Done()
+		runOrphanArtifactCleanup(bgCtx, artStore, logger)
 	}()
 
 	errCh := make(chan error, 2)
@@ -140,15 +165,16 @@ func RunAPIWithPublisher(ctx context.Context, cfg APIConfig, customPub rabbitmq.
 		}
 	}()
 
+	var serveErr error
 	select {
 	case <-ctx.Done():
 		logger.Info("shutdown signal received, draining API servers")
 	case err := <-errCh:
-		bgCancel()
-		return err
+		logger.Error("API server failed, initiating graceful shutdown", "error", err)
+		serveErr = err
 	}
 
-	// 停机时使用有界清理 context，避免复用已取消的根 context（对应 §9.2）
+	// 停机时无论正常信号还是单侧监听失败，均统一关闭双 Server 并等待后台循环退出（ISSUE-034）
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	if err := publicSrv.Shutdown(shutdownCtx); err != nil {
@@ -159,7 +185,22 @@ func RunAPIWithPublisher(ctx context.Context, cfg APIConfig, customPub rabbitmq.
 	}
 	bgCancel()
 	wg.Wait()
-	return nil
+	return serveErr
+}
+
+func runOrphanArtifactCleanup(ctx context.Context, store artifact.Store, logger *slog.Logger) {
+	ticker := time.NewTicker(10 * time.Minute)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if err := store.CleanupOrphanTemp(ctx, 30*time.Minute); err != nil && ctx.Err() == nil {
+				logger.Warn("cleanup orphan temp artifacts failed", "error", err)
+			}
+		}
+	}
 }
 
 // RunWorker 组装并启动独立 Go 评测执行器（对应 §4.2、§9.1-9.2）。
@@ -169,6 +210,18 @@ func RunWorker(ctx context.Context, cfg WorkerConfig, logger *slog.Logger) error
 
 // RunWorkerWithConsumer 允许传入自定义 Consumer（例如单机 EMBED_WORKER=true 的内存队列）。
 func RunWorkerWithConsumer(ctx context.Context, cfg WorkerConfig, customConsumer rabbitmq.Consumer, logger *slog.Logger) error {
+	if strings.TrimSpace(cfg.ServiceToken) == "" {
+		return fmt.Errorf("WORKER_SERVICE_TOKEN is required")
+	}
+	sandbox, err := worker.NewSandboxAdapter(worker.SandboxConfig{
+		Mode:      cfg.SandboxMode,
+		BoxIDBase: cfg.IsolateBoxIDBase,
+		SlotCount: cfg.SlotCount,
+		Env:       cfg.AppEnv,
+	})
+	if err != nil {
+		return fmt.Errorf("init sandbox adapter: %w", err)
+	}
 	var cons rabbitmq.Consumer = customConsumer
 	if cons == nil {
 		mqClient := rabbitmq.NewClient(rabbitmq.Config{
@@ -181,17 +234,19 @@ func RunWorkerWithConsumer(ctx context.Context, cfg WorkerConfig, customConsumer
 	}
 
 	client := worker.NewHTTPJudgeClient(cfg.InternalBaseURL, cfg.ServiceToken, cfg.InternalTimeout)
-	sandbox := worker.NewIsolateSandboxAdapterWithMode(0, cfg.SandboxMode)
 	checker := worker.DefaultOutputChecker{}
 	orchestrator := worker.NewJudgeOrchestrator(cfg.WorkerID, client, sandbox, checker, logger)
 	consumer := worker.NewQueueConsumer(cons, orchestrator, cfg.SlotCount, logger)
 
-	logger.Info("judge worker started", "workerId", cfg.WorkerID, "slots", cfg.SlotCount)
+	logger.Info("judge worker started", "workerId", cfg.WorkerID, "slots", cfg.SlotCount, "sandboxMode", cfg.SandboxMode, "boxIdBase", cfg.IsolateBoxIDBase, "env", cfg.AppEnv)
 	return consumer.Run(ctx)
 }
 
-func newBaseRouter(logger *slog.Logger) *gin.Engine {
+func newBaseRouter(logger *slog.Logger, trustedProxies []string) *gin.Engine {
 	r := gin.New()
+	if err := r.SetTrustedProxies(trustedProxies); err != nil && logger != nil {
+		logger.Warn("set trusted proxies failed", "error", err)
+	}
 	r.Use(requestIDMiddleware())
 	r.Use(gin.CustomRecovery(func(c *gin.Context, recovered any) {
 		logging.FromContext(c.Request.Context(), logger).Error("panic recovered", "panic", recovered)
@@ -201,10 +256,23 @@ func newBaseRouter(logger *slog.Logger) *gin.Engine {
 	return r
 }
 
+func maxBodyBytesMiddleware(maxBytes int64) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		switch c.Request.Method {
+		case http.MethodPost, http.MethodPut, http.MethodPatch:
+			c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, maxBytes)
+		}
+		c.Next()
+	}
+}
+
+// requestIDMiddleware 仅接受合法 UUID 格式的 X-Request-Id，否则重新生成 UUIDv4，防止非法长串击穿 audit_log CHAR(36)（ISSUE-013）。
 func requestIDMiddleware() gin.HandlerFunc {
 	return func(c *gin.Context) {
-		reqID := c.GetHeader("X-Request-Id")
-		if reqID == "" {
+		reqID := strings.TrimSpace(c.GetHeader("X-Request-Id"))
+		if parsed, err := uuid.Parse(reqID); err == nil {
+			reqID = parsed.String()
+		} else {
 			reqID = uuid.NewString()
 		}
 		ctx := logging.WithRequestID(c.Request.Context(), reqID)

@@ -1,0 +1,11 @@
+# 本地开发覆盖文件（仅配合 `make infra-up` 使用，严格绑定 127.0.0.1，严禁用于生产环境）
+services:
+  mysql:
+    ports:
+      - "127.0.0.1:${MYSQL_PORT:-3306}:3306"
+
+  rabbitmq:
+    image: rabbitmq:3.13-management-alpine
+    ports:
+      - "127.0.0.1:${RABBITMQ_PORT:-5672}:5672"
+      - "127.0.0.1:${RABBITMQ_UI_PORT:-15672}:15672"

@@ -1,4 +1,4 @@
-.PHONY: fmt vet test test-integration build seed infra-up infra-down clean
+.PHONY: fmt vet test test-integration build seed infra-up infra-down compose-check clean
 
 BACKEND_DIR := judge-backend
 
@@ -25,10 +25,13 @@ seed:
 	cd $(BACKEND_DIR) && go run ./cmd/seed
 
 infra-up:
-	docker compose -f deploy/docker-compose.yml up -d mysql rabbitmq
+	docker compose --env-file deploy/.env -f deploy/docker-compose.yml -f deploy/docker-compose.dev.yml up -d mysql rabbitmq
 
 infra-down:
-	docker compose -f deploy/docker-compose.yml down
+	docker compose --env-file deploy/.env -f deploy/docker-compose.yml -f deploy/docker-compose.dev.yml down
+
+compose-check:
+	docker compose --env-file deploy/.env.example -f deploy/docker-compose.yml config >/dev/null
 
 clean:
 	rm -rf $(BACKEND_DIR)/bin

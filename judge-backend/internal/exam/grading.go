@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -131,8 +132,15 @@ func (s *GradingService) PublishGrades(ctx context.Context, teacher *protocol.Pr
 		if err != nil {
 			return err
 		}
-		for recID, total := range computeTotalByRecord(records, items, accepted) {
-			if err := s.exams.UpdateRecordTotalScore(ctx, tx, recID, total); err != nil {
+		totals := computeTotalByRecord(records, items, accepted)
+		// ISSUE-005: 按 recordID 升序更新 exam_record，避免随机 Go map 遍历顺序引发锁序死锁
+		recordIDs := make([]uint64, 0, len(totals))
+		for recID := range totals {
+			recordIDs = append(recordIDs, recID)
+		}
+		sort.Slice(recordIDs, func(i, j int) bool { return recordIDs[i] < recordIDs[j] })
+		for _, recID := range recordIDs {
+			if err := s.exams.UpdateRecordTotalScore(ctx, tx, recID, totals[recID]); err != nil {
 				return err
 			}
 		}
@@ -188,7 +196,7 @@ func (s *GradingService) GetMyGrade(ctx context.Context, student *protocol.Princ
 	if err != nil {
 		return nil, fmt.Errorf("check exam member: %w", err)
 	}
-	if !ok {
+	if !ok || e.State == protocol.ExamDraft {
 		return nil, protocol.ErrNotFound
 	}
 	itemDetails, err := s.exams.ListPaperItemDetails(ctx, s.db, e.PaperID)
@@ -375,11 +383,22 @@ func utcTimePtr(t *time.Time) *time.Time {
 	return &u
 }
 
-// parseScoreCents 将 DECIMAL(8,2) 字符串转为整数分，避免 float64（对应 §4.2）。
+// parseScoreCents 将 DECIMAL(8,2) 字符串转为整数分，正确处理 -0.xx 负数，避免 float64（对应 §4.2、ISSUE-026）。
 func parseScoreCents(s string) int64 {
-	parts := strings.SplitN(strings.TrimSpace(s), ".", 2)
+	trimmed := strings.TrimSpace(s)
+	if trimmed == "" {
+		return 0
+	}
+	neg := false
+	if strings.HasPrefix(trimmed, "-") {
+		neg = true
+		trimmed = trimmed[1:]
+	} else if strings.HasPrefix(trimmed, "+") {
+		trimmed = trimmed[1:]
+	}
+	parts := strings.SplitN(trimmed, ".", 2)
 	whole, err := strconv.ParseInt(parts[0], 10, 64)
-	if err != nil {
+	if err != nil || whole < 0 {
 		return 0
 	}
 	var frac int64
@@ -390,19 +409,26 @@ func parseScoreCents(s string) int64 {
 		} else if len(f) > 2 {
 			f = f[:2]
 		}
-		parsedFrac, err := strconv.ParseInt(f, 10, 64)
-		if err != nil {
-			return 0
+		if f != "" {
+			parsedFrac, err := strconv.ParseInt(f, 10, 64)
+			if err != nil || parsedFrac < 0 {
+				return 0
+			}
+			frac = parsedFrac
 		}
-		frac = parsedFrac
 	}
-	if whole < 0 {
-		return whole*100 - frac
+	total := whole*100 + frac
+	if neg {
+		return -total
 	}
-	return whole*100 + frac
+	return total
 }
 
 func formatCents(cents int64) string {
+	if cents < 0 {
+		abs := -cents
+		return fmt.Sprintf("-%d.%02d", abs/100, abs%100)
+	}
 	return fmt.Sprintf("%d.%02d", cents/100, cents%100)
 }
 

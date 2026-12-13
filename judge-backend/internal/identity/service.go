@@ -8,7 +8,9 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/jmoiron/sqlx"
 
@@ -16,6 +18,9 @@ import (
 	"github.com/SoftalkEngineerrrr/Back-end/internal/platform/mysql"
 	"github.com/SoftalkEngineerrrr/Back-end/internal/protocol"
 )
+
+// dummyBcryptHash 用于用户不存在或已停用时执行占位比对，抹平登录耗时侧信道（ISSUE-017）。
+const dummyBcryptHash = "$2a$10$N9qo8uLOickgx2ZMRZoMyeIjZAgcfl7p92ldGxad68LJZdL17lhWy"
 
 // IdentityService 协调登录、会话校验、注销与管理员账户生命周期（对应 UC-01、UC-10、R06、S06）。
 type IdentityService struct {
@@ -61,17 +66,20 @@ type LoginResult struct {
 	ExpiresAt  time.Time
 }
 
-// Login 验证账户密码并签发服务端随机令牌会话（对应 UC-01、§4.2、§5.3.2）。
+// Login 验证账户密码并签发服务端随机令牌会话（对应 UC-01、§4.2、§5.3.2、ISSUE-017）。
 func (s *IdentityService) Login(ctx context.Context, username, password string) (*LoginResult, error) {
 	norm := NormalizeUsername(username)
 	u, err := s.users.FindByUsername(ctx, norm)
 	if err != nil {
 		if errors.Is(err, protocol.ErrNotFound) {
+			// 执行恒定时间占位 bcrypt 比对，避免通过响应耗时枚举有效用户名（ISSUE-017）。
+			_ = s.encoder.Verify(dummyBcryptHash, password)
 			return nil, fmt.Errorf("%w: invalid credentials", protocol.ErrUnauthorized)
 		}
 		return nil, fmt.Errorf("find user by username: %w", err)
 	}
 	if !u.IsActive() {
+		_ = s.encoder.Verify(u.PasswordHash, password)
 		return nil, fmt.Errorf("%w: invalid credentials", protocol.ErrUnauthorized)
 	}
 	if err := s.encoder.Verify(u.PasswordHash, password); err != nil {
@@ -126,11 +134,22 @@ func (s *IdentityService) ListUsers(ctx context.Context, page, size int) ([]User
 	return s.users.ListUsers(ctx, nil, false, page, size)
 }
 
-// ListActiveStudents 查询所有启用状态的学生账户（对应 GET /teacher/students）。
+// ListActiveStudents 查询所有启用状态的学生账户（移除 100 人硬截断上限，ISSUE-029）。
 func (s *IdentityService) ListActiveStudents(ctx context.Context) ([]User, error) {
 	role := protocol.RoleStudent
-	users, _, err := s.users.ListUsers(ctx, &role, true, 1, 100)
-	return users, err
+	const pageSize = 500
+	var all []User
+	for page := 1; page <= 20; page++ {
+		batch, total, err := s.users.ListUsers(ctx, &role, true, page, pageSize)
+		if err != nil {
+			return nil, err
+		}
+		all = append(all, batch...)
+		if int64(len(all)) >= total || len(batch) < pageSize {
+			break
+		}
+	}
+	return all, nil
 }
 
 // Logout 撤销当前会话（对应 UC-01、§6.1 POST /auth/logout）。
@@ -172,11 +191,16 @@ func (s *IdentityService) Authenticate(ctx context.Context, rawToken string) (*A
 	}, nil
 }
 
-// CreateUser 由管理员创建新账户并写入审计日志（对应 UC-10、§6.1 POST /admin/users）。
+// CreateUser 由管理员创建新账户并写入审计日志（对应 UC-10、§6.1 POST /admin/users、ISSUE-017）。
 func (s *IdentityService) CreateUser(ctx context.Context, actor *AuthPrincipal, username, displayName, initialPassword string, role protocol.UserRole) (*User, error) {
 	norm := NormalizeUsername(username)
-	if len(norm) < 3 || len(norm) > 64 || len(displayName) < 1 || len(displayName) > 64 || len(initialPassword) < 8 {
-		return nil, fmt.Errorf("%w: invalid user fields", protocol.ErrValidation)
+	trimmedDisplay := strings.TrimSpace(displayName)
+	displayRunes := utf8.RuneCountInString(trimmedDisplay)
+	if len(norm) < 3 || len(norm) > 64 || displayRunes < 1 || displayRunes > 64 || len(initialPassword) < 8 || len(initialPassword) > 72 {
+		return nil, fmt.Errorf("%w: invalid user fields (password must be 8..72 bytes)", protocol.ErrValidation)
+	}
+	if !protocol.IsValidUserRole(role) {
+		return nil, fmt.Errorf("%w: invalid user role", protocol.ErrValidation)
 	}
 	hash, err := s.encoder.Hash(initialPassword)
 	if err != nil {
@@ -185,7 +209,7 @@ func (s *IdentityService) CreateUser(ctx context.Context, actor *AuthPrincipal, 
 
 	u := &User{
 		Username:     norm,
-		DisplayName:  displayName,
+		DisplayName:  trimmedDisplay,
 		PasswordHash: hash,
 		Role:         role,
 		Status:       protocol.UserStatusActive,
@@ -212,10 +236,13 @@ func (s *IdentityService) CreateUser(ctx context.Context, actor *AuthPrincipal, 
 	return u, nil
 }
 
-// UpdateUserStatus 启用或停用账户；停用时同事务撤销该用户所有有效会话并审计（对应 S06、§5.3.2、§6.1）。
+// UpdateUserStatus 启用或停用账户；禁止管理员停用自身，停用时同事务撤销该用户所有有效会话并审计（对应 S06、ISSUE-017）。
 func (s *IdentityService) UpdateUserStatus(ctx context.Context, actor *AuthPrincipal, targetUserID uint64, status protocol.UserStatus) error {
 	if status != protocol.UserStatusActive && status != protocol.UserStatusDisabled {
 		return fmt.Errorf("%w: invalid user status", protocol.ErrValidation)
+	}
+	if actor != nil && actor.UserID == targetUserID && status == protocol.UserStatusDisabled {
+		return fmt.Errorf("%w: administrator cannot disable own account", protocol.ErrConflict)
 	}
 	return mysql.WithTx(ctx, s.db, func(tx *sqlx.Tx) error {
 		dbNow, err := mysql.NowUTC(ctx, tx)

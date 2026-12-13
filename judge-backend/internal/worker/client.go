@@ -12,6 +12,18 @@ import (
 	"github.com/SoftalkEngineerrrr/Back-end/internal/protocol"
 )
 
+// APIError 表示主应用内部 HTTP 接口返回非 2xx 状态码的结构化错误，用于区分 404/409（终态丢弃）与 5xx（退避重投）。
+type APIError struct {
+	Method     string
+	Path       string
+	StatusCode int
+	Body       string
+}
+
+func (e *APIError) Error() string {
+	return fmt.Sprintf("internal api %s %s status %d: %s", e.Method, e.Path, e.StatusCode, e.Body)
+}
+
 // JudgeClient 定义 Worker 与主应用内部接口通信的窄接口（对应 §4.7、§6.2、§7.5）。
 // Worker 严禁直接访问主应用数据库或使用用户会话 Cookie。
 type JudgeClient interface {
@@ -30,16 +42,32 @@ type HTTPJudgeClient struct {
 	httpClient   *http.Client
 }
 
-// NewHTTPJudgeClient 构造内部 HTTP 客户端。
+// NewHTTPJudgeClient 构造内部 HTTP 客户端并配置连接池复用参数。
 func NewHTTPJudgeClient(baseURL, serviceToken string, timeout time.Duration) *HTTPJudgeClient {
 	if timeout <= 0 {
 		timeout = 15 * time.Second
 	}
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.MaxIdleConns = 32
+	transport.MaxIdleConnsPerHost = 16
+	transport.IdleConnTimeout = 60 * time.Second
 	return &HTTPJudgeClient{
 		baseURL:      baseURL,
 		serviceToken: serviceToken,
-		httpClient:   &http.Client{Timeout: timeout},
+		httpClient: &http.Client{
+			Timeout:   timeout,
+			Transport: transport,
+		},
 	}
+}
+
+// drainAndClose 排空剩余响应体再关闭，确保 Go HTTP Transport 稳定复用 Keep-Alive 连接（ISSUE-011）。
+func drainAndClose(rc io.ReadCloser) {
+	if rc == nil {
+		return
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(rc, 64*1024))
+	_ = rc.Close()
 }
 
 func (c *HTTPJudgeClient) doJSON(ctx context.Context, method, path string, reqBody, respBody any) (int, error) {
@@ -63,12 +91,16 @@ func (c *HTTPJudgeClient) doJSON(ctx context.Context, method, path string, reqBo
 	if err != nil {
 		return 0, err
 	}
-	defer resp.Body.Close()
+	defer drainAndClose(resp.Body)
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		// 仅用于拼装诊断错误信息，读取失败时以空正文回退。
 		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return resp.StatusCode, fmt.Errorf("internal api %s %s status %d: %s", method, path, resp.StatusCode, string(raw))
+		return resp.StatusCode, &APIError{
+			Method:     method,
+			Path:       path,
+			StatusCode: resp.StatusCode,
+			Body:       string(raw),
+		}
 	}
 	if respBody != nil {
 		if err := json.NewDecoder(resp.Body).Decode(respBody); err != nil {
@@ -106,8 +138,8 @@ func (c *HTTPJudgeClient) UpdatePhase(ctx context.Context, attemptID, leaseToken
 
 // DownloadArtifact 携带 X-Lease-Token 从主应用流式下载指定测试点的输入或期望输出制品。
 func (c *HTTPJudgeClient) DownloadArtifact(ctx context.Context, attemptID, caseID string, kind protocol.ArtifactKind, leaseToken string, dst io.Writer) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet,
-		fmt.Sprintf("%s/internal/v1/attempts/%s/artifacts/%s/%s", c.baseURL, attemptID, caseID, kind), nil)
+	path := fmt.Sprintf("/internal/v1/attempts/%s/artifacts/%s/%s", attemptID, caseID, kind)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+path, nil)
 	if err != nil {
 		return err
 	}
@@ -118,10 +150,16 @@ func (c *HTTPJudgeClient) DownloadArtifact(ctx context.Context, attemptID, caseI
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
+	defer drainAndClose(resp.Body)
 
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("download artifact status %d", resp.StatusCode)
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return &APIError{
+			Method:     http.MethodGet,
+			Path:       path,
+			StatusCode: resp.StatusCode,
+			Body:       string(raw),
+		}
 	}
 	_, err = io.Copy(dst, resp.Body)
 	return err

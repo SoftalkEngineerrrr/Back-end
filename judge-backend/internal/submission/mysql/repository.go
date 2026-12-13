@@ -43,14 +43,14 @@ func (r *Repository) FindByUserAndKey(ctx context.Context, ext sqlx.QueryerConte
 	return &s, nil
 }
 
-// LockUserAndGuardForSubmit 严格按锁序锁定 app_user 行与 system_guard 单行，并统计非终态任务数（对应 §4.8.1、§5.3.16）。
+// LockUserAndGuardForSubmit 严格按全局统一锁序先锁 system_guard(1) 再锁 app_user，消除与 RecoverFailedSubmission/ValidateVersion 的死锁（ISSUE-005）。
 func (r *Repository) LockUserAndGuardForSubmit(ctx context.Context, tx *sqlx.Tx, userID uint64) (*time.Time, int, int, int, error) {
-	var lastSubmitAt *time.Time
-	if err := tx.GetContext(ctx, &lastSubmitAt, `SELECT last_submit_at FROM app_user WHERE id = ? FOR UPDATE`, userID); err != nil {
-		return nil, 0, 0, 0, err
-	}
 	var maxPending int
 	if err := tx.GetContext(ctx, &maxPending, `SELECT max_pending FROM system_guard WHERE id = 1 FOR UPDATE`); err != nil {
+		return nil, 0, 0, 0, err
+	}
+	var lastSubmitAt *time.Time
+	if err := tx.GetContext(ctx, &lastSubmitAt, `SELECT last_submit_at FROM app_user WHERE id = ? FOR UPDATE`, userID); err != nil {
 		return nil, 0, 0, 0, err
 	}
 	var userPending int
@@ -73,35 +73,41 @@ func (r *Repository) ResolveForSubmit(ctx context.Context, tx *sqlx.Tx, userID u
 }
 
 func (r *Repository) resolvePracticeForSubmit(ctx context.Context, tx *sqlx.Tx, userID uint64, cmd submission.SubmitCommand) (*submission.ResolvedContext, error) {
-	const q = `
-		SELECT p.visibility, p.status AS p_status, p.owner_id, pv.id AS version_id, pv.status AS v_status, pv.content_hash
-		FROM problem p
-		LEFT JOIN problem_version pv ON pv.id = p.current_version_id
-		WHERE p.id = ?
-		FOR UPDATE`
-	var row struct {
-		Visibility  protocol.ProblemVisibility `db:"visibility"`
-		PStatus     protocol.ProblemStatus     `db:"p_status"`
-		OwnerID     uint64                     `db:"owner_id"`
-		VersionID   *uint64                    `db:"version_id"`
-		VStatus     *protocol.VersionStatus    `db:"v_status"`
-		ContentHash *string                    `db:"content_hash"`
+	// ISSUE-005: 拆分 JOIN FOR UPDATE，仅按单表锁序锁定 problem 行，不锁只读 READY 的 problem_version
+	const pq = `SELECT visibility, status AS p_status, owner_id, current_version_id FROM problem WHERE id = ? FOR UPDATE`
+	var prow struct {
+		Visibility       protocol.ProblemVisibility `db:"visibility"`
+		PStatus          protocol.ProblemStatus     `db:"p_status"`
+		OwnerID          uint64                     `db:"owner_id"`
+		CurrentVersionID *uint64                    `db:"current_version_id"`
 	}
-	if err := tx.GetContext(ctx, &row, q, cmd.ProblemID); err != nil {
+	if err := tx.GetContext(ctx, &prow, pq, cmd.ProblemID); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return &submission.ResolvedContext{HasProblemAccess: false}, nil
 		}
 		return nil, err
 	}
-	hasAccess := row.VersionID != nil && row.VStatus != nil && *row.VStatus == protocol.VersionReady &&
-		row.PStatus == protocol.ProblemActive && (row.Visibility == protocol.VisibilityPublic || row.OwnerID == userID)
-	if !hasAccess || row.ContentHash == nil {
+	if prow.CurrentVersionID == nil || prow.PStatus != protocol.ProblemActive || (prow.Visibility != protocol.VisibilityPublic && prow.OwnerID != userID) {
+		return &submission.ResolvedContext{HasProblemAccess: false}, nil
+	}
+	var vrow struct {
+		ID          uint64                 `db:"id"`
+		Status      protocol.VersionStatus `db:"status"`
+		ContentHash *string                `db:"content_hash"`
+	}
+	if err := tx.GetContext(ctx, &vrow, `SELECT id, status, content_hash FROM problem_version WHERE id = ?`, *prow.CurrentVersionID); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return &submission.ResolvedContext{HasProblemAccess: false}, nil
+		}
+		return nil, err
+	}
+	if vrow.Status != protocol.VersionReady || vrow.ContentHash == nil {
 		return &submission.ResolvedContext{HasProblemAccess: false}, nil
 	}
 	return &submission.ResolvedContext{
 		ContextType:        protocol.ContextPractice,
-		ProblemVersionID:   *row.VersionID,
-		VersionContentHash: *row.ContentHash,
+		ProblemVersionID:   vrow.ID,
+		VersionContentHash: *vrow.ContentHash,
 		EnvironmentDigest:  r.trustedEnvDigest,
 		AllowedLanguages:   protocol.AllLanguages(),
 		HasProblemAccess:   true,
@@ -125,9 +131,21 @@ func (r *Repository) resolveExamForSubmit(ctx context.Context, tx *sqlx.Tx, user
 		}
 		return nil, err
 	}
+	if ex.State == protocol.ExamDraft {
+		return &submission.ResolvedContext{HasProblemAccess: false}, nil
+	}
 	var memberCnt int
 	if err := tx.GetContext(ctx, &memberCnt, `SELECT COUNT(*) FROM exam_member WHERE exam_id = ? AND user_id = ?`, ex.ID, userID); err != nil {
 		return nil, err
+	}
+	// ISSUE-007: 先判成员资格再查考卷题目，消除非成员利用 403/404 枚举考题的预言机
+	if memberCnt == 0 {
+		return &submission.ResolvedContext{
+			ContextType:      protocol.ContextExam,
+			ExamID:           &ex.ID,
+			HasProblemAccess: true,
+			IsExamMember:     false,
+		}, nil
 	}
 	const itemQ = `
 		SELECT pi.id AS paper_item_id, pv.id AS version_id, pv.content_hash
@@ -161,7 +179,7 @@ func (r *Repository) resolveExamForSubmit(ctx context.Context, tx *sqlx.Tx, user
 		PaperItemID:        &item.PaperItemID,
 		AllowedLanguages:   allowed,
 		HasProblemAccess:   true,
-		IsExamMember:       memberCnt > 0,
+		IsExamMember:       true,
 		ExamWindowOpen:     windowOpen,
 	}, nil
 }
@@ -477,11 +495,16 @@ func (r *Repository) ClaimPendingBatch(ctx context.Context, token string, dbNow,
 			OR (status = 'PUBLISHING' AND publish_lease_until <= ?)
 		ORDER BY id ASC
 		LIMIT ?`
-	if _, err := r.db.ExecContext(ctx, upd, token, leaseUntil, dbNow, dbNow, limit); err != nil {
+	res, err := r.db.ExecContext(ctx, upd, token, leaseUntil, dbNow, dbNow, limit)
+	if err != nil {
 		return nil, err
 	}
+	// ISSUE-016: UPDATE 影响 0 行时直接跳过后续 SELECT，消除每秒空扫
+	if n, err := res.RowsAffected(); err == nil && n == 0 {
+		return nil, nil
+	}
 	var events []submission.OutboxEvent
-	err := r.db.SelectContext(ctx, &events, `
+	err = r.db.SelectContext(ctx, &events, `
 		SELECT id, judge_attempt_id, event_type, schema_version, status, publish_attempts, next_publish_at, publish_lease_until, publish_token, sent_at, created_at
 		FROM outbox_event WHERE publish_token = ? AND status = 'PUBLISHING' ORDER BY id ASC`, token)
 	return events, err

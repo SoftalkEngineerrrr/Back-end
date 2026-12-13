@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"time"
 
-	_ "github.com/go-sql-driver/mysql"
+	gomysql "github.com/go-sql-driver/mysql"
 	"github.com/jmoiron/sqlx"
 )
 
@@ -18,9 +18,30 @@ type Config struct {
 	ConnMaxLifetime time.Duration
 }
 
-// NewDB 创建配置了 UTC 时区与 READ COMMITTED 隔离级别的 MySQL 连接池（对应 §4.2、§5.1）。
+// NormalizeDSN 强制在 DSN 层面启用 READ-COMMITTED、clientFoundRows、parseTime 与 UTC 时区，
+// 确保连接池内所有新建物理连接一致生效（修复单连接 SET SESSION 与 RowsAffected==0 误报，ISSUE-014）。
+func NormalizeDSN(rawDSN string) (string, error) {
+	parsed, err := gomysql.ParseDSN(rawDSN)
+	if err != nil {
+		return "", fmt.Errorf("parse mysql dsn: %w", err)
+	}
+	parsed.ParseTime = true
+	parsed.Loc = time.UTC
+	parsed.ClientFoundRows = true
+	if parsed.Params == nil {
+		parsed.Params = make(map[string]string)
+	}
+	parsed.Params["transaction_isolation"] = "'READ-COMMITTED'"
+	return parsed.FormatDSN(), nil
+}
+
+// NewDB 创建配置了 UTC 时区、clientFoundRows 与全池 READ COMMITTED 隔离级别的 MySQL 连接池（对应 §4.2、§5.1、ISSUE-014）。
 func NewDB(ctx context.Context, cfg Config) (*sqlx.DB, error) {
-	db, err := sqlx.ConnectContext(ctx, "mysql", cfg.DSN)
+	dsn, err := NormalizeDSN(cfg.DSN)
+	if err != nil {
+		return nil, err
+	}
+	db, err := sqlx.ConnectContext(ctx, "mysql", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("connect mysql: %w", err)
 	}
@@ -32,11 +53,6 @@ func NewDB(ctx context.Context, cfg Config) (*sqlx.DB, error) {
 	}
 	if cfg.ConnMaxLifetime > 0 {
 		db.SetConnMaxLifetime(cfg.ConnMaxLifetime)
-	}
-	if _, err := db.ExecContext(ctx, "SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED"); err != nil {
-		// 初始化失败关闭连接池，主错误已返回。
-		_ = db.Close()
-		return nil, fmt.Errorf("set isolation level: %w", err)
 	}
 	return db, nil
 }

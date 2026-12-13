@@ -5,12 +5,45 @@ RUN go mod download
 COPY . .
 RUN CGO_ENABLED=0 GOOS=linux go build -o /out/worker ./cmd/worker
 
+FROM debian:bookworm-slim AS isolate-builder
+ARG ISOLATE_VERSION=v2.1
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential ca-certificates git libcap-dev libsystemd-dev pkg-config \
+    && rm -rf /var/lib/apt/lists/*
+RUN git clone --depth 1 --branch "${ISOLATE_VERSION}" https://github.com/ioi/isolate.git /tmp/isolate \
+    && make -C /tmp/isolate isolate \
+    && make -C /tmp/isolate PREFIX=/usr/local install
+
 FROM debian:bookworm-slim
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    ca-certificates tzdata g++ gcc python3 openjdk-17-jdk-headless \
+    ca-certificates tzdata libcap2 libsystemd0 \
+    g++ gcc python3 openjdk-17-jdk-headless \
     && rm -rf /var/lib/apt/lists/*
+
 RUN useradd -m -u 10002 ojworker
+
+COPY --from=isolate-builder /usr/local/bin/isolate /usr/local/bin/isolate
+COPY --from=isolate-builder /usr/local/etc/isolate /usr/local/etc/isolate
+
+# 配置 isolate 沙箱根目录与低权限沙箱 UID 区间（60000-60999），并限制仅 ojworker 可通过 setuid 调用 isolate（ISSUE-001）
+RUN printf '%s\n' \
+    'box_root = /var/local/lib/isolate' \
+    'cg_root = auto' \
+    'first_uid = 60000' \
+    'first_gid = 60000' \
+    'num_boxes = 1000' \
+    > /usr/local/etc/isolate \
+    && mkdir -p /var/local/lib/isolate /run/isolate \
+    && chown root:ojworker /usr/local/bin/isolate \
+    && chmod 4750 /usr/local/bin/isolate
+
 WORKDIR /app
 COPY --from=builder /out/worker /app/worker
+RUN chown ojworker:ojworker /app/worker
+
+ENV APP_ENV=prod \
+    SANDBOX_MODE=isolate \
+    ISOLATE_BOX_ID_BASE=0
+
 USER ojworker
 ENTRYPOINT ["/app/worker"]

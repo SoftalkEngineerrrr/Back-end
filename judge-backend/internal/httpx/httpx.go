@@ -14,6 +14,8 @@ import (
 const (
 	// DefaultPage 默认分页页码（§6.1）。
 	DefaultPage = 1
+	// MaxPage 分页页码上限，防止大偏移量导致整数溢出或全表慢查询（ISSUE-029）。
+	MaxPage = 10000
 	// DefaultPageSize 默认每页条数（§6.1）。
 	DefaultPageSize = 20
 	// MaxPageSize 每页最大条数（§6.1）。
@@ -53,11 +55,13 @@ func PrincipalFromGin(c *gin.Context) (*Principal, bool) {
 	return p, ok
 }
 
-// ParsePage 从 HTTP 查询参数解析并归一化 page 与 size（page<=0 回落为 1；size<=0 或 >100 回落为 20，对应 §6.1）。
+// ParsePage 从 HTTP 查询参数解析并归一化 page 与 size（page<=0 回落为 1、>MaxPage 钳制为 MaxPage；size<=0 或 >100 回落为 20，对应 §6.1、ISSUE-029）。
 func ParsePage(c *gin.Context) (page, size int) {
 	page, err := strconv.Atoi(c.DefaultQuery("page", strconv.Itoa(DefaultPage)))
 	if err != nil || page <= 0 {
 		page = DefaultPage
+	} else if page > MaxPage {
+		page = MaxPage
 	}
 	size, err = strconv.Atoi(c.DefaultQuery("size", strconv.Itoa(DefaultPageSize)))
 	if err != nil || size <= 0 || size > MaxPageSize {

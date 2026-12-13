@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/jmoiron/sqlx"
 
 	"github.com/SoftalkEngineerrrr/Back-end/internal/platform/artifact"
@@ -24,8 +25,8 @@ const (
 	maxAutoRetries       = 2                // P0 最多首轮 + 2 次自动重试（§4.8）
 )
 
-// ValidationFinishedCallback 在 VALIDATION 提交到达终态时通知题库服务更新版本状态（对应 §5.3.4）。
-type ValidationFinishedCallback func(ctx context.Context, tx *sqlx.Tx, versionID uint64, expectedContentHash string, verdict protocol.Verdict, dbNow time.Time) error
+// ValidationFinishedCallback 在 VALIDATION 提交到达终态时通知题库服务更新版本状态（含 submissionID 防旧回调误伤，ISSUE-009）。
+type ValidationFinishedCallback func(ctx context.Context, tx *sqlx.Tx, versionID, submissionID uint64, expectedContentHash string, verdict protocol.Verdict, dbNow time.Time) error
 
 // JudgeCoordinator 处理 Worker 的领取、心跳、阶段上报、制品下载与结果回报（对应 R03、S02、D02）。
 type JudgeCoordinator struct {
@@ -102,6 +103,9 @@ func (c *JudgeCoordinator) Heartbeat(ctx context.Context, attemptID uint64, rawT
 
 // UpdatePhase 更新活跃租约的执行阶段 PREPARING/COMPILING/RUNNING/REPORTING（对应 §6.2）。
 func (c *JudgeCoordinator) UpdatePhase(ctx context.Context, attemptID uint64, rawToken string, phase protocol.JudgePhase) error {
+	if !protocol.IsValidJudgePhase(phase) {
+		return fmt.Errorf("%w: invalid judge phase", protocol.ErrValidation)
+	}
 	dbNow, err := mysql.NowUTC(ctx, c.db)
 	if err != nil {
 		return err
@@ -129,8 +133,11 @@ func (c *JudgeCoordinator) OpenArtifact(ctx context.Context, attemptID, testCase
 	return c.artifacts.Open(ctx, meta.ObjectKey)
 }
 
-// Complete 以 submission -> attempt 锁顺序执行 fencing 校验、幂等判定并写回结果（对应 S02、§4.8.3）。
+// Complete 以 submission -> attempt 锁顺序执行 fencing 校验、结果合法性校验、幂等判定并写回结果（对应 S02、§4.8.3、ISSUE-010）。
 func (c *JudgeCoordinator) Complete(ctx context.Context, attemptID uint64, req protocol.ResultReportRequest) (*protocol.ResultReportResponse, error) {
+	if !protocol.IsValidReportVerdict(req.Verdict) {
+		return nil, fmt.Errorf("%w: invalid report verdict %q", protocol.ErrValidation, req.Verdict)
+	}
 	tokenHash := HashLeaseToken(req.LeaseToken)
 	var status string
 
@@ -162,7 +169,7 @@ func (c *JudgeCoordinator) Complete(ctx context.Context, attemptID uint64, req p
 			return err
 		}
 		if snap.ContextType == protocol.ContextValidation && c.onValidation != nil {
-			if err := c.onValidation(ctx, tx, snap.ProblemVersionID, snap.VersionContentHash, req.Verdict, dbNow); err != nil {
+			if err := c.onValidation(ctx, tx, snap.ProblemVersionID, snap.SubmissionID, snap.VersionContentHash, req.Verdict, dbNow); err != nil {
 				return err
 			}
 		}
@@ -197,7 +204,7 @@ func (c *JudgeCoordinator) ReportInfraFailure(ctx context.Context, attemptID uin
 			return err
 		}
 		if exhausted && snap.ContextType == protocol.ContextValidation && c.onValidation != nil {
-			return c.onValidation(ctx, tx, snap.ProblemVersionID, snap.VersionContentHash, protocol.VerdictSystemError, dbNow)
+			return c.onValidation(ctx, tx, snap.ProblemVersionID, snap.SubmissionID, snap.VersionContentHash, protocol.VerdictSystemError, dbNow)
 		}
 		return nil
 	})
@@ -272,7 +279,7 @@ func (s *RecoveryService) RecoverExpiredAttempts(ctx context.Context) error {
 				return err
 			}
 			if exhausted && snap.ContextType == protocol.ContextValidation && s.onValidation != nil {
-				return s.onValidation(ctx, tx, snap.ProblemVersionID, snap.VersionContentHash, protocol.VerdictSystemError, now)
+				return s.onValidation(ctx, tx, snap.ProblemVersionID, snap.SubmissionID, snap.VersionContentHash, protocol.VerdictSystemError, now)
 			}
 			return nil
 		}); err != nil {
@@ -329,20 +336,28 @@ func (s *RecoveryService) AdminListTasks(ctx context.Context, filter TaskFilter)
 	return s.repo.ListTasks(ctx, filter)
 }
 
-// AdminRecoverSubmission 管理员人工恢复 FAILED 提交（需原因、幂等语义、已 CLOSED 考试拒绝并写审计，对应 §4.8.3、§6.1）。
-func (s *RecoveryService) AdminRecoverSubmission(ctx context.Context, admin *protocol.Principal, submissionID uint64, reason string) (uint64, uint32, bool, error) {
-	if strings.TrimSpace(reason) == "" {
-		return 0, 0, false, fmt.Errorf("%w: recovery reason is required", protocol.ErrValidation)
+// AdminRecoverSubmission 管理员人工恢复 FAILED 提交（需原因与 UUID 幂等键、严格拒绝非 FAILED/VALIDATION/已 CLOSED 考试、受全局容量保护并写审计，ISSUE-008）。
+func (s *RecoveryService) AdminRecoverSubmission(ctx context.Context, admin *protocol.Principal, submissionID uint64, idempotencyKey, reason string) (uint64, uint32, protocol.SubmissionStatus, bool, error) {
+	trimmedReason := strings.TrimSpace(reason)
+	if trimmedReason == "" {
+		return 0, 0, "", false, fmt.Errorf("%w: recovery reason is required", protocol.ErrValidation)
 	}
+	parsedKey, err := uuid.Parse(strings.TrimSpace(idempotencyKey))
+	if err != nil {
+		return 0, 0, "", false, fmt.Errorf("%w: Idempotency-Key must be a valid UUID", protocol.ErrValidation)
+	}
+	normKey := parsedKey.String()
+
 	var newAttemptID uint64
 	var attemptNo uint32
+	var currentStatus protocol.SubmissionStatus
 	var alreadyRecovered bool
-	err := mysql.WithTx(ctx, s.db, func(tx *sqlx.Tx) error {
+	err = mysql.WithTx(ctx, s.db, func(tx *sqlx.Tx) error {
 		dbNow, err := mysql.NowUTC(ctx, tx)
 		if err != nil {
 			return err
 		}
-		newAttemptID, attemptNo, alreadyRecovered, err = s.repo.RecoverFailedSubmission(ctx, tx, submissionID, dbNow)
+		newAttemptID, attemptNo, currentStatus, alreadyRecovered, err = s.repo.RecoverFailedSubmission(ctx, tx, submissionID, normKey, trimmedReason, dbNow)
 		if err != nil {
 			return err
 		}
@@ -354,9 +369,14 @@ func (s *RecoveryService) AdminRecoverSubmission(ctx context.Context, admin *pro
 			Action:      "SUBMISSION_RECOVERED",
 			TargetType:  "submission",
 			TargetID:    submissionID,
-			Detail:      map[string]any{"reason": reason, "newAttemptId": newAttemptID, "attemptNo": attemptNo},
-			RequestID:   logging.RequestIDFromContext(ctx),
+			Detail: map[string]any{
+				"reason":         trimmedReason,
+				"idempotencyKey": normKey,
+				"newAttemptId":   newAttemptID,
+				"attemptNo":      attemptNo,
+			},
+			RequestID: logging.RequestIDFromContext(ctx),
 		})
 	})
-	return newAttemptID, attemptNo, alreadyRecovered, err
+	return newAttemptID, attemptNo, currentStatus, alreadyRecovered, err
 }

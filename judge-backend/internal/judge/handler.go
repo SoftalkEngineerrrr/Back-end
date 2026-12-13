@@ -211,7 +211,7 @@ type recoverRequest struct {
 	Reason string `json:"reason" binding:"required"`
 }
 
-// RecoverSubmission 处理 POST /api/v1/admin/submissions/{id}/recover。
+// RecoverSubmission 处理 POST /api/v1/admin/submissions/{id}/recover（强制校验 Idempotency-Key，ISSUE-008）。
 func (h *AdminJudgeHandler) RecoverSubmission(c *gin.Context) {
 	admin, _ := httpx.PrincipalFromGin(c)
 	subID, err := httpx.PathUint64(c, "id")
@@ -219,12 +219,17 @@ func (h *AdminJudgeHandler) RecoverSubmission(c *gin.Context) {
 		httpx.RespondError(c, err)
 		return
 	}
+	idempotencyKey := c.GetHeader("Idempotency-Key")
+	if idempotencyKey == "" {
+		httpx.RespondError(c, protocol.NewAppError(http.StatusUnprocessableEntity, "VALIDATION_ERROR", "Idempotency-Key header is required", nil))
+		return
+	}
 	var req recoverRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
 		httpx.RespondError(c, protocol.ErrValidation)
 		return
 	}
-	newAttemptID, attemptNo, alreadyRecovered, err := h.recovery.AdminRecoverSubmission(c.Request.Context(), admin, subID, req.Reason)
+	newAttemptID, attemptNo, status, alreadyRecovered, err := h.recovery.AdminRecoverSubmission(c.Request.Context(), admin, subID, idempotencyKey, req.Reason)
 	if err != nil {
 		httpx.RespondError(c, err)
 		return
@@ -233,7 +238,7 @@ func (h *AdminJudgeHandler) RecoverSubmission(c *gin.Context) {
 		"submissionId":     strconv.FormatUint(subID, 10),
 		"newAttemptId":     strconv.FormatUint(newAttemptID, 10),
 		"attemptNo":        attemptNo,
-		"status":           protocol.SubmissionQueued,
+		"status":           status,
 		"alreadyRecovered": alreadyRecovered,
 	})
 }

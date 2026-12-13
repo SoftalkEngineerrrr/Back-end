@@ -7,6 +7,7 @@ import (
 	"io"
 	"log/slog"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -46,11 +47,22 @@ func NewSubmissionService(db *sqlx.DB, repo SubmissionRepository, resolver Submi
 	}
 }
 
-// Submit 实现 A01 与 S01 正式提交与可靠投递流程（先查幂等 -> 锁用户与守卫 -> 事务内复查幂等 -> 写入 submission/attempt/outbox）。
+// Submit 实现 A01 与 S01 正式提交与可靠投递流程（先 D1 纯参数校验 -> 查幂等 -> 锁守卫与用户 -> 事务内复查幂等 -> 写入 submission/attempt/outbox）。
 func (s *SubmissionService) Submit(ctx context.Context, userID uint64, cmd SubmitCommand, idempotencyKey string) (*SubmitResult, error) {
-	if _, err := uuid.Parse(idempotencyKey); err != nil {
+	parsedKey, err := uuid.Parse(strings.TrimSpace(idempotencyKey))
+	if err != nil {
 		return nil, fmt.Errorf("%w: Idempotency-Key must be a valid UUID", protocol.ErrValidation)
 	}
+	idempotencyKey = parsedKey.String()
+
+	// ISSUE-015: 将无状态 D1 纯参数校验提前到获取全局 system_guard 单行锁之前，避免非法请求争抢全局锁
+	if len(cmd.SourceCode) == 0 || len(cmd.SourceCode) > protocol.MaxSourceCodeBytes || strings.TrimSpace(cmd.SourceCode) == "" {
+		return nil, fmt.Errorf("%w: sourceCode must be 1..%d bytes", protocol.ErrValidation, protocol.MaxSourceCodeBytes)
+	}
+	if !protocol.IsSupportedLanguage(cmd.Language) {
+		return nil, fmt.Errorf("%w: unsupported language", protocol.ErrValidation)
+	}
+
 	reqHash := ComputeRequestHash(cmd)
 	reqID := logging.RequestIDFromContext(ctx)
 
@@ -70,9 +82,9 @@ func (s *SubmissionService) Submit(ctx context.Context, userID uint64, cmd Submi
 		return nil, err
 	}
 
-	// 2. 显式短事务：按固定锁序 user -> system_guard -> exam -> problem_version 串行检查与写入（对应 §4.8.1）
+	// 2. 显式短事务：按全局统一锁序 system_guard -> app_user -> exam -> problem -> problem_version 串行检查与写入（对应 §4.8.1、ISSUE-005）
 	var created *Submission
-	err := mysql.WithTx(ctx, s.db, func(tx *sqlx.Tx) error {
+	err = mysql.WithTx(ctx, s.db, func(tx *sqlx.Tx) error {
 		lastSubmitAt, userPending, maxGlobal, globalPending, err := s.repo.LockUserAndGuardForSubmit(ctx, tx, userID)
 		if err != nil {
 			return err
@@ -156,7 +168,20 @@ func (s *SubmissionService) Submit(ctx context.Context, userID uint64, cmd Submi
 	}, nil
 }
 
-// EnqueueValidation 实现 problem.ValidationEnqueuer 接口，在教师触发版本校验时同事务创建 VALIDATION 提交与 Outbox（对应 §5.3.4、§5.3.16）。
+// LockQuotaForValidation 在 ValidateVersion 锁题前先按全局锁序锁定 system_guard -> app_user 并检查全局容量（ISSUE-005）。
+func (s *SubmissionService) LockQuotaForValidation(ctx context.Context, tx *sqlx.Tx, teacherID uint64) error {
+	_, _, maxGlobal, globalPending, err := s.repo.LockUserAndGuardForSubmit(ctx, tx, teacherID)
+	if err != nil {
+		return err
+	}
+	if maxGlobal > 0 && globalPending >= maxGlobal {
+		return protocol.ErrCapacityExceeded
+	}
+	return nil
+}
+
+// EnqueueValidation 实现 problem.ValidationEnqueuer 接口，在教师触发版本校验时同事务创建 VALIDATION 提交与 Outbox（对应 §5.3.4、§5.3.16、ISSUE-005）。
+// 调用方须在锁定 problem/problem_version 前先调用 LockQuotaForValidation。
 func (s *SubmissionService) EnqueueValidation(
 	ctx context.Context,
 	tx *sqlx.Tx,
@@ -166,13 +191,6 @@ func (s *SubmissionService) EnqueueValidation(
 ) (uint64, error) {
 	if len(sourceCode) == 0 || len(sourceCode) > protocol.MaxSourceCodeBytes {
 		return 0, fmt.Errorf("%w: reference sourceCode must be 1..%d bytes", protocol.ErrValidation, protocol.MaxSourceCodeBytes)
-	}
-	_, _, maxGlobal, globalPending, err := s.repo.LockUserAndGuardForSubmit(ctx, tx, teacherID)
-	if err != nil {
-		return 0, err
-	}
-	if maxGlobal > 0 && globalPending >= maxGlobal {
-		return 0, protocol.ErrCapacityExceeded
 	}
 	dbNow, err := mysql.NowUTC(ctx, tx)
 	if err != nil {
@@ -237,9 +255,15 @@ func (s *AuthorizedQueryService) QuerySubmission(ctx context.Context, principal 
 		pollAfter = protocol.DefaultPollAfterMS
 	}
 
-	attempts := rec.Attempts
-	if attempts == nil {
-		attempts = []AttemptView{}
+	attempts := make([]AttemptView, 0, len(rec.Attempts))
+	for _, a := range rec.Attempts {
+		if !isAdmin {
+			// ISSUE-028: 非管理员视角脱敏内部 Worker 拓扑与基础设施错误码，避免暴露集群细节
+			a.WorkerID = nil
+			a.LeaseUntil = nil
+			a.InfraErrorCode = nil
+		}
+		attempts = append(attempts, a)
 	}
 
 	view := &SubmissionView{
@@ -255,8 +279,8 @@ func (s *AuthorizedQueryService) QuerySubmission(ctx context.Context, principal 
 		Verdict:            rec.FinalVerdict,
 		AcceptedAt:         rec.AcceptedAt.UTC(),
 		UpdatedAt:          rec.UpdatedAt.UTC(),
-		FinishedAt:         rec.FinishedAt,
-		RetryAt:            rec.RetryAt,
+		FinishedAt:         utcTimePtr(rec.FinishedAt),
+		RetryAt:            utcTimePtr(rec.RetryAt),
 		RetryCount:         rec.RetryCount,
 		VersionNo:          rec.VersionNo,
 		VersionContentHash: rec.VersionContentHash,
@@ -309,20 +333,30 @@ func (s *AuthorizedQueryService) QuerySubmission(ctx context.Context, principal 
 	return view, nil
 }
 
+func utcTimePtr(t *time.Time) *time.Time {
+	if t == nil {
+		return nil
+	}
+	u := t.UTC()
+	return &u
+}
+
 func (s *AuthorizedQueryService) readExpectedPreview(ctx context.Context, key string, maxBytes int64) *string {
 	if s.artifacts == nil || key == "" {
 		return nil
 	}
 	rc, err := s.artifacts.Open(ctx, key)
 	if err != nil {
+		slog.Warn("open expected artifact preview failed", "objectKey", key, "requestId", logging.RequestIDFromContext(ctx), "error", err)
 		return nil
 	}
 	defer rc.Close()
-	b, err := io.ReadAll(io.LimitReader(rc, maxBytes))
+	b, err := io.ReadAll(io.LimitReader(rc, maxBytes+4))
 	if err != nil {
+		slog.Warn("read expected artifact preview failed", "objectKey", key, "requestId", logging.RequestIDFromContext(ctx), "error", err)
 		return nil
 	}
-	str := string(b)
+	str := protocol.TruncateUTF8Bytes(string(b), int(maxBytes))
 	return &str
 }
 

@@ -43,7 +43,8 @@ type ProblemRepository interface {
 	ListTestCasesByVersion(ctx context.Context, ext sqlx.QueryerContext, versionID uint64) ([]TestCase, error)
 }
 
-// ValidationEnqueuer 定义触发参考代码校验入队的窄接口，避免 problem 直接依赖 submission 实现（对应 R02、§5.3.4）。
+// ValidationEnqueuer 定义触发参考代码校验入队的窄接口，避免 problem 直接依赖 submission 实现（对应 R02、§5.3.4、ISSUE-005）。
 type ValidationEnqueuer interface {
+	LockQuotaForValidation(ctx context.Context, tx *sqlx.Tx, teacherID uint64) error
 	EnqueueValidation(ctx context.Context, tx *sqlx.Tx, teacherID, problemVersionID uint64, language protocol.Language, sourceCode, versionContentHash string) (uint64, error)
 }

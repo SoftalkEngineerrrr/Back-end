@@ -17,6 +17,8 @@ type ExamRepository interface {
 	ListPapers(ctx context.Context, ownerID uint64, isAdmin bool, page, size int) ([]PaperSummaryDTO, int64, error)
 	ListPaperItemDetails(ctx context.Context, ext sqlx.QueryerContext, paperID uint64) ([]PaperItemDetailDTO, error)
 	ReplacePaperItems(ctx context.Context, tx *sqlx.Tx, paperID uint64, expectedRevision uint32, items []PaperItem) error
+	VerifyProblemVersionsAccessible(ctx context.Context, ext sqlx.QueryerContext, actorID uint64, isAdmin bool, versionIDs []uint64) error
+	ListPaperProblemAudits(ctx context.Context, ext sqlx.QueryerContext, paperID uint64) ([]PaperProblemAudit, error)
 	ListPaperItems(ctx context.Context, ext sqlx.QueryerContext, paperID uint64) ([]PaperItem, error)
 	CountDistinctProblemsInPaper(ctx context.Context, ext sqlx.QueryerContext, paperID uint64) (total int, distinctProblems int, readyCount int, err error)
 	SealPaper(ctx context.Context, tx *sqlx.Tx, paperID uint64, sealedAt time.Time) error
@@ -28,6 +30,7 @@ type ExamRepository interface {
 	FindExamMeta(ctx context.Context, examID uint64) (paperTitle string, ownerName string, memberCount int, err error)
 	ListExamMembers(ctx context.Context, ext sqlx.QueryerContext, examID uint64) ([]ExamMemberDTO, error)
 	ListExamProblemsForViewer(ctx context.Context, examID, userID uint64) ([]ExamProblemSummaryDTO, error)
+	VerifyActiveUsersExist(ctx context.Context, ext sqlx.QueryerContext, userIDs []uint64) error
 	ReplaceExamMembers(ctx context.Context, tx *sqlx.Tx, examID uint64, userIDs []uint64) error
 	CountExamMembers(ctx context.Context, ext sqlx.QueryerContext, examID uint64) (int, error)
 	IsExamMember(ctx context.Context, ext sqlx.QueryerContext, examID, userID uint64) (bool, error)
@@ -51,6 +54,17 @@ type SubmissionQueryRepository interface {
 	ListAcceptedRecordItems(ctx context.Context, ext sqlx.QueryerContext, examID uint64) ([]AcceptedRecordItem, error)
 	ListMemberSubmissionStats(ctx context.Context, ext sqlx.QueryerContext, examID uint64) ([]MemberSubmissionStat, error)
 	ListStudentItemVerdicts(ctx context.Context, ext sqlx.QueryerContext, examID, userID uint64) ([]StudentItemVerdict, error)
+}
+
+// PaperProblemAudit 用于发布预检与发布考试时一次校验试卷题目归属、可见性、就绪状态与总分上限（ISSUE-004/006/007）。
+type PaperProblemAudit struct {
+	ProblemVersionID uint64                     `db:"problem_version_id"`
+	ProblemID        uint64                     `db:"problem_id"`
+	OwnerID          uint64                     `db:"owner_id"`
+	Visibility       protocol.ProblemVisibility `db:"visibility"`
+	ProblemStatus    protocol.ProblemStatus     `db:"problem_status"`
+	VersionStatus    protocol.VersionStatus     `db:"version_status"`
+	FullScore        string                     `db:"full_score"`
 }
 
 // AcceptedRecordItem 表示某考生在某道试卷题上存在至少一次有效 AC 提交。

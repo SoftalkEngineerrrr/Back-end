@@ -165,6 +165,63 @@ func (r *Repository) ReplacePaperItems(ctx context.Context, tx *sqlx.Tx, paperID
 	return nil
 }
 
+// VerifyProblemVersionsAccessible 批量校验所有 problemVersionId 存在、所属题目 ACTIVE 且对当前教师合法可见（ISSUE-004）。
+func (r *Repository) VerifyProblemVersionsAccessible(ctx context.Context, ext sqlx.QueryerContext, actorID uint64, isAdmin bool, versionIDs []uint64) error {
+	if len(versionIDs) == 0 {
+		return nil
+	}
+	query, args, err := sqlx.In(`
+		SELECT pv.id, p.owner_id, p.visibility, p.status
+		FROM problem_version pv
+		JOIN problem p ON p.id = pv.problem_id
+		WHERE pv.id IN (?)`, versionIDs)
+	if err != nil {
+		return err
+	}
+	var rows []struct {
+		ID         uint64                     `db:"id"`
+		OwnerID    uint64                     `db:"owner_id"`
+		Visibility protocol.ProblemVisibility `db:"visibility"`
+		Status     protocol.ProblemStatus     `db:"status"`
+	}
+	if err := sqlx.SelectContext(ctx, ext, &rows, query, args...); err != nil {
+		return err
+	}
+	if len(rows) != len(versionIDs) {
+		return protocol.ErrNotFound
+	}
+	for _, row := range rows {
+		if row.Status != protocol.ProblemActive {
+			return protocol.ErrNotFound
+		}
+		if !isAdmin && row.Visibility != protocol.VisibilityPublic && row.OwnerID != actorID {
+			return protocol.ErrNotFound
+		}
+	}
+	return nil
+}
+
+// ListPaperProblemAudits 一次查询试卷全部题目的归属、可见性、就绪状态与分值，供发布预检与发布考试复核（ISSUE-004/006/007）。
+func (r *Repository) ListPaperProblemAudits(ctx context.Context, ext sqlx.QueryerContext, paperID uint64) ([]exam.PaperProblemAudit, error) {
+	const q = `
+		SELECT
+			pi.problem_version_id,
+			pv.problem_id,
+			p.owner_id,
+			p.visibility,
+			p.status AS problem_status,
+			pv.status AS version_status,
+			pi.full_score
+		FROM paper_item pi
+		JOIN problem_version pv ON pv.id = pi.problem_version_id
+		JOIN problem p ON p.id = pv.problem_id
+		WHERE pi.paper_id = ?
+		ORDER BY pi.ordinal ASC`
+	var audits []exam.PaperProblemAudit
+	err := sqlx.SelectContext(ctx, ext, &audits, q, paperID)
+	return audits, err
+}
+
 func (r *Repository) ListPaperItems(ctx context.Context, ext sqlx.QueryerContext, paperID uint64) ([]exam.PaperItem, error) {
 	var items []exam.PaperItem
 	err := sqlx.SelectContext(ctx, ext, &items,
@@ -398,6 +455,34 @@ func (r *Repository) ListExamProblemsForViewer(ctx context.Context, examID, user
 		})
 	}
 	return out, nil
+}
+
+// VerifyActiveUsersExist 校验所有待导入考生账号均存在且处于 ACTIVE 状态，避免触发外键 500（ISSUE-004/BE-16）。
+func (r *Repository) VerifyActiveUsersExist(ctx context.Context, ext sqlx.QueryerContext, userIDs []uint64) error {
+	unique := make([]uint64, 0, len(userIDs))
+	seen := make(map[uint64]struct{}, len(userIDs))
+	for _, uid := range userIDs {
+		if _, dup := seen[uid]; dup {
+			continue
+		}
+		seen[uid] = struct{}{}
+		unique = append(unique, uid)
+	}
+	if len(unique) == 0 {
+		return fmt.Errorf("%w: exam members cannot be empty", protocol.ErrValidation)
+	}
+	query, args, err := sqlx.In(`SELECT COUNT(*) FROM app_user WHERE id IN (?) AND status = 'ACTIVE'`, unique)
+	if err != nil {
+		return err
+	}
+	var cnt int
+	if err := sqlx.GetContext(ctx, ext, &cnt, query, args...); err != nil {
+		return err
+	}
+	if cnt != len(unique) {
+		return fmt.Errorf("%w: one or more exam member userIds do not exist or are disabled", protocol.ErrValidation)
+	}
+	return nil
 }
 
 func (r *Repository) ReplaceExamMembers(ctx context.Context, tx *sqlx.Tx, examID uint64, userIDs []uint64) error {

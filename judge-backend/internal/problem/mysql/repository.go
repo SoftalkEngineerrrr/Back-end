@@ -25,12 +25,17 @@ func NewRepository(db *sqlx.DB) *Repository {
 	return &Repository{db: db}
 }
 
+func escapeLike(raw string) string {
+	r := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
+	return r.Replace(raw)
+}
+
 func (r *Repository) ListPublic(ctx context.Context, filter problem.ProblemFilter) ([]problem.Problem, int64, error) {
 	where := "WHERE p.visibility = 'PUBLIC' AND p.status = 'ACTIVE' AND p.current_version_id IS NOT NULL"
 	args := make([]any, 0, 4)
 	if kw := strings.TrimSpace(filter.Keyword); kw != "" {
-		where += " AND p.title LIKE ?"
-		args = append(args, "%"+kw+"%")
+		where += " AND p.title LIKE ? ESCAPE '\\\\'"
+		args = append(args, "%"+escapeLike(kw)+"%")
 	}
 	if filter.Difficulty != nil && *filter.Difficulty != "" {
 		where += " AND pv.difficulty = ?"
@@ -58,8 +63,8 @@ func (r *Repository) ListPublicSummaries(ctx context.Context, filter problem.Pro
 	where := "WHERE p.visibility = 'PUBLIC' AND p.status = 'ACTIVE' AND p.current_version_id IS NOT NULL"
 	args := make([]any, 0, 4)
 	if kw := strings.TrimSpace(filter.Keyword); kw != "" {
-		where += " AND p.title LIKE ?"
-		args = append(args, "%"+kw+"%")
+		where += " AND p.title LIKE ? ESCAPE '\\\\'"
+		args = append(args, "%"+escapeLike(kw)+"%")
 	}
 	if filter.Difficulty != nil && *filter.Difficulty != "" {
 		where += " AND pv.difficulty = ?"
@@ -120,10 +125,21 @@ func (r *Repository) ListTeacherSummaries(ctx context.Context, ownerID uint64, i
 		args = append(args, ownerID)
 	}
 	if kw := strings.TrimSpace(filter.Keyword); kw != "" {
-		where += " AND p.title LIKE ?"
-		args = append(args, "%"+kw+"%")
+		where += " AND p.title LIKE ? ESCAPE '\\\\'"
+		args = append(args, "%"+escapeLike(kw)+"%")
 	}
-	countQ := `SELECT COUNT(*) FROM problem p ` + where
+	if filter.Difficulty != nil && *filter.Difficulty != "" {
+		where += " AND COALESCE(lv.difficulty, cv.difficulty, 'MEDIUM') = ?"
+		args = append(args, *filter.Difficulty)
+	}
+	fromJoin := `
+		FROM problem p
+		JOIN app_user u ON u.id = p.owner_id
+		LEFT JOIN problem_version cv ON cv.id = p.current_version_id
+		LEFT JOIN problem_version lv ON lv.id = (
+			SELECT v2.id FROM problem_version v2 WHERE v2.problem_id = p.id ORDER BY v2.version_no DESC LIMIT 1
+		) `
+	countQ := `SELECT COUNT(*) ` + fromJoin + where
 	var total int64
 	if err := r.db.GetContext(ctx, &total, countQ, args...); err != nil {
 		return nil, 0, err
@@ -136,13 +152,7 @@ func (r *Repository) ListTeacherSummaries(ctx context.Context, ownerID uint64, i
 			cv.version_no AS current_version_no,
 			u.display_name AS owner_name,
 			COALESCE(lv.ready_at, lv.created_at, p.created_at) AS updated_at,
-			lv.id AS latest_version_id
-		FROM problem p
-		JOIN app_user u ON u.id = p.owner_id
-		LEFT JOIN problem_version cv ON cv.id = p.current_version_id
-		LEFT JOIN problem_version lv ON lv.id = (
-			SELECT v2.id FROM problem_version v2 WHERE v2.problem_id = p.id ORDER BY v2.version_no DESC LIMIT 1
-		) ` + where + `
+			lv.id AS latest_version_id ` + fromJoin + where + `
 		ORDER BY p.id DESC LIMIT ? OFFSET ?`
 	listArgs := append(append([]any{}, args...), filter.Size, offset)
 	var rows []struct {
@@ -350,19 +360,41 @@ func (r *Repository) CreateDraftVersionFrom(ctx context.Context, tx *sqlx.Tx, pr
 }
 
 func (r *Repository) FindVersionByID(ctx context.Context, versionID uint64) (*problem.ProblemVersion, *problem.Problem, error) {
-	return r.getVersion(ctx, r.db, versionID, false)
+	return r.getVersion(ctx, r.db, versionID)
 }
 
+// LockVersionByID 严格按全局单表锁序先锁 problem 再锁 problem_version，消除与 PublishProblem/ForkVersion 的 AB-BA 死锁（ISSUE-005）。
 func (r *Repository) LockVersionByID(ctx context.Context, tx *sqlx.Tx, versionID uint64) (*problem.ProblemVersion, *problem.Problem, error) {
-	return r.getVersion(ctx, tx, versionID, true)
+	var problemID uint64
+	if err := tx.GetContext(ctx, &problemID, `SELECT problem_id FROM problem_version WHERE id = ?`, versionID); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, nil, protocol.ErrNotFound
+		}
+		return nil, nil, err
+	}
+	p, err := r.LockProblemByID(ctx, tx, problemID)
+	if err != nil {
+		return nil, nil, err
+	}
+	const vq = `
+		SELECT id, problem_id, version_no, statement_md, difficulty, status, revision, checker_type,
+			time_limit_ms, wall_limit_ms, memory_limit_kb, output_limit_bytes, content_hash,
+			validation_submission_id, created_at, ready_at
+		FROM problem_version
+		WHERE id = ?
+		FOR UPDATE`
+	var v problem.ProblemVersion
+	if err := tx.GetContext(ctx, &v, vq, versionID); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, nil, protocol.ErrNotFound
+		}
+		return nil, nil, err
+	}
+	return &v, p, nil
 }
 
-func (r *Repository) getVersion(ctx context.Context, ext sqlx.QueryerContext, versionID uint64, forUpdate bool) (*problem.ProblemVersion, *problem.Problem, error) {
-	suffix := ""
-	if forUpdate {
-		suffix = " FOR UPDATE"
-	}
-	q := fmt.Sprintf(`
+func (r *Repository) getVersion(ctx context.Context, ext sqlx.QueryerContext, versionID uint64) (*problem.ProblemVersion, *problem.Problem, error) {
+	const q = `
 		SELECT
 			v.id AS v_id, v.problem_id AS v_problem_id, v.version_no AS v_version_no, v.statement_md AS v_statement_md,
 			v.difficulty AS v_difficulty, v.status AS v_status, v.revision AS v_revision, v.checker_type AS v_checker_type,
@@ -373,7 +405,7 @@ func (r *Repository) getVersion(ctx context.Context, ext sqlx.QueryerContext, ve
 			p.status AS p_status, p.current_version_id AS p_current_version_id, p.created_at AS p_created_at
 		FROM problem_version v
 		JOIN problem p ON p.id = v.problem_id
-		WHERE v.id = ?%s`, suffix)
+		WHERE v.id = ?`
 	var row struct {
 		VID                     uint64                     `db:"v_id"`
 		VProblemID              uint64                     `db:"v_problem_id"`
@@ -508,6 +540,7 @@ func (r *Repository) UpsertTestCase(ctx context.Context, tx *sqlx.Tx, tc *proble
 		INSERT INTO test_case (problem_version_id, ordinal, is_sample, input_key, expected_key, input_hash, expected_hash, input_bytes, expected_bytes)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON DUPLICATE KEY UPDATE
+			id = LAST_INSERT_ID(id),
 			is_sample = VALUES(is_sample),
 			input_key = VALUES(input_key),
 			expected_key = VALUES(expected_key),

@@ -29,6 +29,7 @@ func TestParsePage(t *testing.T) {
 		{"negative page and oversize", "page=-2&size=101", DefaultPage, DefaultPageSize},
 		{"zero values", "page=0&size=0", DefaultPage, DefaultPageSize},
 		{"non-numeric values", "page=abc&size=xyz", DefaultPage, DefaultPageSize},
+		{"oversize page clamped to MaxPage", "page=9999999&size=20", MaxPage, 20},
 	}
 
 	for _, tc := range tests {

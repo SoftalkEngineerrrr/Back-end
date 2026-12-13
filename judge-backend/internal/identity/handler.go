@@ -2,9 +2,11 @@ package identity
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"net/http"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -18,17 +20,74 @@ const (
 	SessionCookieName = "oj_session"
 	CSRFCookieName    = "csrf_token"
 	CSRFHeaderName    = "X-CSRF-Token"
+
+	loginRateLimitWindow      = 5 * time.Minute
+	loginRateLimitMaxFailures = 10
 )
+
+// loginRateLimiter 基于内存滑动窗口按 IP 与账号双维度限制连续登录失败（ISSUE-017）。
+type loginRateLimiter struct {
+	mu       sync.Mutex
+	failures map[string][]time.Time
+}
+
+func newLoginRateLimiter() *loginRateLimiter {
+	return &loginRateLimiter{failures: make(map[string][]time.Time)}
+}
+
+func (l *loginRateLimiter) allow(key string, now time.Time) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	cutoff := now.Add(-loginRateLimitWindow)
+	ts := l.failures[key]
+	kept := ts[:0]
+	for _, t := range ts {
+		if t.After(cutoff) {
+			kept = append(kept, t)
+		}
+	}
+	if len(kept) == 0 {
+		delete(l.failures, key)
+		return true
+	}
+	l.failures[key] = kept
+	return len(kept) < loginRateLimitMaxFailures
+}
+
+func (l *loginRateLimiter) recordFailure(key string, now time.Time) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	cutoff := now.Add(-loginRateLimitWindow)
+	ts := l.failures[key]
+	kept := ts[:0]
+	for _, t := range ts {
+		if t.After(cutoff) {
+			kept = append(kept, t)
+		}
+	}
+	l.failures[key] = append(kept, now)
+}
+
+func (l *loginRateLimiter) reset(key string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	delete(l.failures, key)
+}
 
 // AuthHandler 处理登录、登出与当前用户信息（对应 §4.7、§6.1）。
 type AuthHandler struct {
 	svc          *IdentityService
 	cookieSecure bool
+	limiter      *loginRateLimiter
 }
 
 // NewAuthHandler 创建认证边界处理器。
 func NewAuthHandler(svc *IdentityService, cookieSecure bool) *AuthHandler {
-	return &AuthHandler{svc: svc, cookieSecure: cookieSecure}
+	return &AuthHandler{
+		svc:          svc,
+		cookieSecure: cookieSecure,
+		limiter:      newLoginRateLimiter(),
+	}
 }
 
 type loginRequest struct {
@@ -54,17 +113,33 @@ func toUserSummaryDTO(u *User) userSummaryDTO {
 	}
 }
 
-// Login 处理 POST /api/v1/auth/login。
+// Login 处理 POST /api/v1/auth/login（含 IP+账号双维度防爆破限流，ISSUE-017）。
 func (h *AuthHandler) Login(c *gin.Context) {
 	var req loginRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
 		httpx.RespondError(c, protocol.NewAppError(http.StatusUnprocessableEntity, "VALIDATION_ERROR", "invalid login payload", err))
 		return
 	}
+	now := time.Now().UTC()
+	ipKey := "ip:" + c.ClientIP()
+	userKey := "user:" + NormalizeUsername(req.Username)
+	if h.limiter != nil && (!h.limiter.allow(ipKey, now) || !h.limiter.allow(userKey, now)) {
+		err429 := protocol.NewAppError(http.StatusTooManyRequests, "RATE_LIMITED", "too many failed login attempts, please retry later", nil)
+		err429.RetryAfter = 60
+		httpx.RespondError(c, err429)
+		return
+	}
 	res, err := h.svc.Login(c.Request.Context(), req.Username, req.Password)
 	if err != nil {
+		if h.limiter != nil && errors.Is(err, protocol.ErrUnauthorized) {
+			h.limiter.recordFailure(ipKey, now)
+			h.limiter.recordFailure(userKey, now)
+		}
 		httpx.RespondError(c, err)
 		return
+	}
+	if h.limiter != nil {
+		h.limiter.reset(userKey)
 	}
 	maxAge := int(h.svc.sessionTTL.Seconds())
 	c.SetSameSite(http.SameSiteLaxMode)
@@ -129,7 +204,12 @@ func (h *AuthHandler) AuthMiddleware() gin.HandlerFunc {
 		}
 		p, err := h.svc.Authenticate(c.Request.Context(), raw)
 		if err != nil {
-			httpx.RespondError(c, protocol.ErrUnauthorized)
+			if errors.Is(err, protocol.ErrUnauthorized) {
+				httpx.RespondError(c, protocol.ErrUnauthorized)
+			} else {
+				slog.Error("authenticate failed due to backend error", "requestId", logging.RequestIDFromContext(c.Request.Context()), "error", err)
+				httpx.RespondError(c, err)
+			}
 			c.Abort()
 			return
 		}
@@ -287,7 +367,7 @@ func (h *AdminUserHandler) UpdateUserStatus(c *gin.Context) {
 	}
 	updated, err := h.svc.GetUserByID(c.Request.Context(), targetID)
 	if err != nil {
-		c.Status(http.StatusNoContent)
+		httpx.RespondError(c, err)
 		return
 	}
 	c.JSON(http.StatusOK, toUserSummaryDTO(updated))

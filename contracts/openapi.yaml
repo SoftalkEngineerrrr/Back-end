@@ -1345,6 +1345,9 @@ paths:
         - name: keyword
           in: query
           schema: { type: string }
+        - name: difficulty
+          in: query
+          schema: { $ref: '#/components/schemas/Difficulty' }
         - $ref: '#/components/parameters/PageParam'
         - $ref: '#/components/parameters/SizeParam'
       responses:
@@ -1812,8 +1815,11 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/UserSummary' }
-        '204':
-          description: 状态已更新（无法回读用户概要时的兜底响应）
+        '409':
+          description: 禁止管理员停用自身账户
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
 
   /admin/judge/tasks:
     get:
@@ -1836,10 +1842,15 @@ paths:
   /admin/submissions/{id}/recover:
     post:
       tags: [admin]
-      summary: 管理员人工恢复 FAILED 提交（已 CLOSED 考试拒绝）
+      summary: 管理员人工恢复 FAILED 提交（需 Idempotency-Key；拒绝非 FAILED、VALIDATION 与已 CLOSED 考试）
       security: [{ sessionCookie: [], csrfHeader: [] }]
       parameters:
         - $ref: '#/components/parameters/IdPathParam'
+        - name: Idempotency-Key
+          in: header
+          required: true
+          description: UUID 格式幂等键（同键同原因幂等返回，异载荷返回 409 IDEMPOTENCY_CONFLICT）
+          schema: { type: string, format: uuid }
       requestBody:
         required: true
         content:
@@ -1852,7 +1863,17 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/RecoverSubmissionResponse' }
         '409':
-          description: 非 FAILED 提交或所属考试已关闭
+          description: 非 FAILED 提交、VALIDATION 上下文、所属考试已关闭或幂等键冲突
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '422':
+          description: 缺少或非法 Idempotency-Key / 原因
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '429':
+          description: 全局待评测队列已满（system_guard.max_pending）
           content:
             application/json:
               schema: { $ref: '#/components/schemas/ErrorResponse' }

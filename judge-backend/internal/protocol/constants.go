@@ -21,12 +21,34 @@ const (
 	// MaxPaperItems 单张试卷允许配置的最大题目数量（对应 §5.3.7）。
 	MaxPaperItems = 20
 
+	// MaxPaperTotalScoreCents 单张试卷总分上限（10000.00 分 = 1,000,000 分，对齐 exam_record.chk_record_score，ISSUE-006）。
+	MaxPaperTotalScoreCents = 1000000
+
 	// MaxExamDuration 单场考试允许的最大时长（8 小时，对应 §5.3.8）。
 	MaxExamDuration = 8 * time.Hour
+
+	// MaxCompileLogBytes 编译日志持久化上限（留足余量低于 MySQL TEXT 65535 字节上限，ISSUE-013）。
+	MaxCompileLogBytes = 60000
 
 	// DefaultOrganization 题面详情中展示的默认出题组织名称。
 	DefaultOrganization = "软件工程课程组"
 )
+
+// TruncateUTF8Bytes 按合法 UTF-8 字符边界截断字符串，确保字节数不超过 maxBytes 且不破坏多字节字符（ISSUE-013）。
+func TruncateUTF8Bytes(s string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	if len(s) <= maxBytes {
+		return s
+	}
+	// 从 maxBytes 回退至合法 UTF-8 rune 起始字节边界
+	end := maxBytes
+	for end > 0 && (s[end]&0xC0) == 0x80 {
+		end--
+	}
+	return s[:end]
+}
 
 // DefaultAllowedLanguagesJSON 将 AllLanguages() 序列化为考试默认的 allowed_languages JSON 字符串。
 func DefaultAllowedLanguagesJSON() string {
